@@ -386,7 +386,9 @@ if(NOT (NINFER_USE_ROCM AND NINFER_ROCM_MUSE_ONLY))
   add_subdirectory(targets/qwen3_6_27b)
   add_subdirectory(targets/qwen3_6_35b_a3b)
 endif()
-add_subdirectory(targets/muse_glimmer_1_5)
+if(NINFER_USE_ROCM)
+  add_subdirectory(targets/muse_glimmer_1_5)
+endif()
 
 target_link_libraries(ninfer_engine
   PRIVATE

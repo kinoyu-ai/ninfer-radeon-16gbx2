@@ -23,6 +23,13 @@ struct TextConfig {
     static constexpr int gate_up_rows = 2 * intermediate;       // 39936
 
     static constexpr int sliding_window       = 2048;
+    // A forward call appends every row before its first query reads the ring.
+    // Retain the old window across the largest prefill or speculative block.
+    static constexpr std::uint32_t max_prefill = 1024;
+    static constexpr int swa_capacity(std::uint32_t chunk) noexcept {
+        const auto extent = chunk < 16 ? 16u : (chunk > max_prefill ? max_prefill : chunk);
+        return sliding_window + static_cast<int>((extent + 62u) & ~63u);
+    }
     static constexpr int swa_pattern_period   = 4; // [Local, Local, Local, Global]
     static constexpr float rms_eps            = 1.0e-5F;
     static constexpr float post_norm_eps      = 1.0e-8F;
@@ -102,6 +109,7 @@ struct VisionConfig {
     static constexpr int intermediate     = 8960;
     static constexpr int heads            = 16;
     static constexpr int head_dim         = hidden / heads; // 96
+    static constexpr int max_image_side   = 896;
     static constexpr int patch_size       = 14;
     static constexpr int patch_temporal   = 2;
     static constexpr int pos_emb_side     = 32;

@@ -33,23 +33,20 @@ struct RocmMailboxState {
     static constexpr std::uint32_t kRingSlots     = 64;
     static constexpr std::uint32_t kMaxBlocks     = 16;
     static constexpr std::size_t kChunkMaxBytes   = 2ULL * 1024ULL * 1024ULL; // 2 MiB per chunk
-    static constexpr std::uint32_t kFlagStrideU32 = 32; // 128 B cacheline separation per flag
+    static constexpr std::uint32_t kFlagStrideU64 = 16; // 128 B cacheline separation per flag
 
     // Pinned coherent host memory mapped into both GPUs' address spaces.
-    // Layout:
-    //   payload_host[rank]: kRingSlots * kChunkMaxBytes (actually kRingSlots slots for small
-    //     payloads <= 64 KiB, plus dedicated 2-slot large staging for prefill chunks > 64 KiB
-    //     to keep total host memory compact ~16 MiB!).
+    // Each rank has 64 small slots and 2 large slots, 12 MiB of payload in total.
     static constexpr std::size_t kSmallSlotBytes = 128ULL * 1024ULL; // covers T=1 BF16 & T=16 INT8-G64 (110 KB)!
     static constexpr std::uint32_t kLargeSlots   = 2;
 
     std::uint8_t* small_payload[2] = {nullptr, nullptr}; // each kRingSlots * kSmallSlotBytes (8 MiB)
     std::uint8_t* large_payload[2] = {nullptr, nullptr}; // each kLargeSlots * kChunkMaxBytes (4 MiB)
-    std::uint32_t* small_ready     = nullptr; // [kRingSlots][2][kMaxBlocks][kFlagStrideU32]
-    std::uint32_t* small_done      = nullptr;
-    std::uint32_t* large_ready     = nullptr; // [kLargeSlots][2][kMaxBlocks][kFlagStrideU32]
-    std::uint32_t* large_done      = nullptr;
-    std::uint32_t* failed_flag     = nullptr; // single coherent u32 sticky error flag
+    std::uint64_t* small_ready     = nullptr; // [kRingSlots][2][kMaxBlocks][kFlagStrideU64]
+    std::uint64_t* small_done      = nullptr;
+    std::uint64_t* large_ready     = nullptr; // [kLargeSlots][2][kMaxBlocks][kFlagStrideU64]
+    std::uint64_t* large_done      = nullptr;
+    std::uint64_t* failed_flag     = nullptr; // single coherent u64 sticky error flag
     std::uint64_t* dev_seq_small[2] = {nullptr, nullptr};
     std::uint64_t* dev_seq_large[2] = {nullptr, nullptr};
 
@@ -99,11 +96,11 @@ struct RocmMailboxState {
                        "large_payload");
         }
         const std::size_t small_flags_bytes =
-            static_cast<std::size_t>(kRingSlots) * 2 * kMaxBlocks * kFlagStrideU32 *
-            sizeof(std::uint32_t);
+            static_cast<std::size_t>(kRingSlots) * 2 * kMaxBlocks * kFlagStrideU64 *
+            sizeof(std::uint64_t);
         const std::size_t large_flags_bytes =
-            static_cast<std::size_t>(kLargeSlots) * 2 * kMaxBlocks * kFlagStrideU32 *
-            sizeof(std::uint32_t);
+            static_cast<std::size_t>(kLargeSlots) * 2 * kMaxBlocks * kFlagStrideU64 *
+            sizeof(std::uint64_t);
         alloc_host(reinterpret_cast<void**>(&small_ready), small_flags_bytes, coh_flags,
                    "small_ready");
         alloc_host(reinterpret_cast<void**>(&small_done), small_flags_bytes, coh_flags,
@@ -112,7 +109,7 @@ struct RocmMailboxState {
                    "large_ready");
         alloc_host(reinterpret_cast<void**>(&large_done), large_flags_bytes, coh_flags,
                    "large_done");
-        alloc_host(reinterpret_cast<void**>(&failed_flag), kFlagStrideU32 * sizeof(std::uint32_t),
+        alloc_host(reinterpret_cast<void**>(&failed_flag), kFlagStrideU64 * sizeof(std::uint64_t),
                    coh_flags, "failed_flag");
 
         int prev = 0;
@@ -151,14 +148,14 @@ __device__ __forceinline__ std::size_t rocm_flag_index(std::uint32_t slot, int r
     return ((static_cast<std::size_t>(slot) * 2 + static_cast<std::size_t>(rank)) *
                 RocmMailboxState::kMaxBlocks +
             static_cast<std::size_t>(blk)) *
-           RocmMailboxState::kFlagStrideU32;
+           RocmMailboxState::kFlagStrideU64;
 }
 
-__device__ __forceinline__ bool rocm_wait_flag_ge(std::uint32_t* flag_ptr, std::uint32_t target,
-                                                  std::uint32_t* failed_flag) {
+__device__ __forceinline__ bool rocm_wait_flag_ge(std::uint64_t* flag_ptr, std::uint64_t target,
+                                                  std::uint64_t* failed_flag) {
     constexpr std::uint32_t kMaxPolls = 50000000u;
     for (std::uint32_t poll = 0; poll < kMaxPolls; ++poll) {
-        const std::uint32_t seen =
+        const std::uint64_t seen =
             __hip_atomic_load(flag_ptr, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
         if (seen >= target) { return true; }
         if ((poll & 0x3ffu) == 0x3ffu) {
@@ -172,26 +169,15 @@ __device__ __forceinline__ bool rocm_wait_flag_ge(std::uint32_t* flag_ptr, std::
     return false;
 }
 
-// Inline BF16 chunked AllReduce kernel using coherent host mailbox (2-flag ring, graph-safe).
-// Device-resident *seq_ptr increments once per call on block 0 thread 0 (broadcast via shared mem?
-// No: every block computes seq = *seq_ptr + 1 BEFORE block 0 advances it at kernel exit? Even
-// safer: host/separate tiny bump OR compute seq from *seq_ptr, and block 0 does NOT write *seq_ptr
-// until all blocks finish? Across blocks in one launch we cannot sync without grid sync; instead
-// pass `seq_offset` from a device counter incremented by a 1-thread bump or have each block read
-// the same `*seq_ptr` and bump in a separate tiny? Even better: pass `uint32_t slot_count` and
-// update `*seq_ptr` via atomicAdd? No, multi-block atomicAdd gives different values per block!
-// Solution: each block reads the SAME `*seq_ptr` (which starts at 0, so epoch = *seq_ptr + 1),
-// AND a dedicated 1-lane tail/head kernel bumps `*seq_ptr` by 1 — OR since `allreduce_sum` is
-// single-block for decode? Wait: for decode (<=32KB) we use 2 blocks, so a 1-thread bump kernel
-// costs <1us inside a HIP graph and guarantees every block sees the exact same `epoch`!)
+// One stream-ordered bump gives all blocks the same generation on graph replay.
 __global__ void rocm_bump_seq_kernel(std::uint64_t* __restrict__ seq_ptr) {
     if (threadIdx.x == 0 && blockIdx.x == 0) { *seq_ptr += 1ULL; }
 }
 
 __global__ __launch_bounds__(256) void rocm_mailbox_allreduce_bf16_kernel(
     __nv_bfloat16* __restrict__ local_buf, std::uint8_t* __restrict__ send_ring,
-    const std::uint8_t* __restrict__ recv_ring, std::uint32_t* __restrict__ ready_flags,
-    std::uint32_t* __restrict__ done_flags, std::uint32_t* __restrict__ failed_flag,
+    const std::uint8_t* __restrict__ recv_ring, std::uint64_t* __restrict__ ready_flags,
+    std::uint64_t* __restrict__ done_flags, std::uint64_t* __restrict__ failed_flag,
     const std::uint64_t* __restrict__ seq_ptr, std::size_t n_elems, std::size_t slot_stride_bytes,
     std::uint32_t ring_slots, int rank, int nblocks) {
     __shared__ std::uint64_t s_epoch;
@@ -207,15 +193,15 @@ __global__ __launch_bounds__(256) void rocm_mailbox_allreduce_bf16_kernel(
     __syncthreads();
     if (s_abort) { return; }
 
-    const std::uint32_t epoch      = static_cast<std::uint32_t>(s_epoch);
+    const std::uint64_t epoch      = s_epoch;
     const std::uint32_t slot       = static_cast<std::uint32_t>((s_epoch - 1ULL) % ring_slots);
-    const std::uint32_t prev_epoch = (s_epoch > ring_slots) ? (epoch - ring_slots) : 0u;
+    const std::uint64_t prev_epoch = (s_epoch > ring_slots) ? (epoch - ring_slots) : 0u;
     const int peer                 = 1 - rank;
 
-    std::uint32_t* my_ready   = &ready_flags[rocm_flag_index(slot, rank, bid)];
-    std::uint32_t* peer_ready = &ready_flags[rocm_flag_index(slot, peer, bid)];
-    std::uint32_t* my_done    = &done_flags[rocm_flag_index(slot, rank, bid)];
-    std::uint32_t* peer_done  = &done_flags[rocm_flag_index(slot, peer, bid)];
+    std::uint64_t* my_ready   = &ready_flags[rocm_flag_index(slot, rank, bid)];
+    std::uint64_t* peer_ready = &ready_flags[rocm_flag_index(slot, peer, bid)];
+    std::uint64_t* my_done    = &done_flags[rocm_flag_index(slot, rank, bid)];
+    std::uint64_t* peer_done  = &done_flags[rocm_flag_index(slot, peer, bid)];
 
     // Step 1: Wait for peer to finish reading our previous occupant of this ring slot.
     if (prev_epoch > 0u) {
@@ -300,13 +286,28 @@ __global__ __launch_bounds__(256) void rocm_mailbox_allreduce_bf16_kernel(
     }
 }
 
+__device__ __forceinline__ std::uint32_t pack_wire_pair(int x, int y, __half scale) {
+    std::uint16_t bits;
+    __builtin_memcpy(&bits, &scale, sizeof(bits));
+    return static_cast<std::uint8_t>(x) | (static_cast<std::uint32_t>(y & 255) << 8) |
+           (static_cast<std::uint32_t>(bits) << 16);
+}
+
+__device__ __forceinline__ std::uint32_t sum_wire_pairs(std::uint32_t local, std::int8_t x,
+                                                         std::int8_t y, float remote_scale) {
+    const float scale = __half2float(__ushort_as_half(static_cast<std::uint16_t>(local >> 16)));
+    const float a = static_cast<std::int8_t>(local & 255u) * scale;
+    const float b = static_cast<std::int8_t>((local >> 8) & 255u) * scale;
+    return pack_bf16x2(a + x * remote_scale, b + y * remote_scale);
+}
+
 // INT8 Group-64 Quantized Write-Combined Host Mailbox AllReduce (1.94x less PCIe 3.0 x4 traffic!).
 // Packs 8 groups (512B INT8 codes + 16B FP16 scales) into LDS so EVERY PCIe transfer is a
 // 100% coalesced 16-byte uint4 TLP burst (zero 2-byte uncoalesced scale writes!).
 __global__ __launch_bounds__(256) void rocm_mailbox_allreduce_int8_g64_kernel(
     __nv_bfloat16* __restrict__ local_buf, std::uint8_t* __restrict__ send_ring,
-    const std::uint8_t* __restrict__ recv_ring, std::uint32_t* __restrict__ ready_flags,
-    std::uint32_t* __restrict__ done_flags, std::uint32_t* __restrict__ failed_flag,
+    const std::uint8_t* __restrict__ recv_ring, std::uint64_t* __restrict__ ready_flags,
+    std::uint64_t* __restrict__ done_flags, std::uint64_t* __restrict__ failed_flag,
     const std::uint64_t* __restrict__ seq_ptr, std::size_t n_groups, std::size_t slot_stride_bytes,
     std::uint32_t ring_slots, int rank, int nblocks) {
     __shared__ std::uint64_t s_epoch;
@@ -326,15 +327,15 @@ __global__ __launch_bounds__(256) void rocm_mailbox_allreduce_int8_g64_kernel(
     __syncthreads();
     if (s_abort) { return; }
 
-    const std::uint32_t epoch      = static_cast<std::uint32_t>(s_epoch);
+    const std::uint64_t epoch      = s_epoch;
     const std::uint32_t slot       = static_cast<std::uint32_t>((s_epoch - 1ULL) % ring_slots);
-    const std::uint32_t prev_epoch = (s_epoch > ring_slots) ? (epoch - ring_slots) : 0u;
+    const std::uint64_t prev_epoch = (s_epoch > ring_slots) ? (epoch - ring_slots) : 0u;
     const int peer                 = 1 - rank;
 
-    std::uint32_t* my_ready   = &ready_flags[rocm_flag_index(slot, rank, bid)];
-    std::uint32_t* peer_ready = &ready_flags[rocm_flag_index(slot, peer, bid)];
-    std::uint32_t* my_done    = &done_flags[rocm_flag_index(slot, rank, bid)];
-    std::uint32_t* peer_done  = &done_flags[rocm_flag_index(slot, peer, bid)];
+    std::uint64_t* my_ready   = &ready_flags[rocm_flag_index(slot, rank, bid)];
+    std::uint64_t* peer_ready = &ready_flags[rocm_flag_index(slot, peer, bid)];
+    std::uint64_t* my_done    = &done_flags[rocm_flag_index(slot, rank, bid)];
+    std::uint64_t* peer_done  = &done_flags[rocm_flag_index(slot, peer, bid)];
 
     if (prev_epoch > 0u) {
         if (tid == 0) {
@@ -358,7 +359,9 @@ __global__ __launch_bounds__(256) void rocm_mailbox_allreduce_int8_g64_kernel(
     const std::size_t c_beg    = static_cast<std::size_t>(bid) * c_per_b;
     const std::size_t c_end    = (c_beg + c_per_b < n_chunks) ? (c_beg + c_per_b) : n_chunks;
 
-    const auto* local_u32 = reinterpret_cast<const std::uint32_t*>(local_buf);
+    // The local BF16 pair is dead once encoded. Keep its two codes and scale in
+    // the same 32 bits until receive, so both ranks add identical wire values.
+    auto* local_u32 = reinterpret_cast<std::uint32_t*>(local_buf);
     for (std::size_t ch = c_beg; ch < c_end; ++ch) {
         const std::size_t g = ch * 8 + static_cast<std::size_t>(warp);
         const float2 v      = bf16x2_bits_to_float2(local_u32[g * 32 + static_cast<std::size_t>(lane)]);
@@ -374,6 +377,7 @@ __global__ __launch_bounds__(256) void rocm_mailbox_allreduce_int8_g64_kernel(
         int q1            = __float2int_rn(v.y * inv);
         q0                = q0 < -127 ? -127 : (q0 > 127 ? 127 : q0);
         q1                = q1 < -127 ? -127 : (q1 > 127 ? 127 : q1);
+        local_u32[g * 32 + lane] = pack_wire_pair(q0, q1, sc_h);
         s_q[warp][lane * 2]     = static_cast<std::int8_t>(q0);
         s_q[warp][lane * 2 + 1] = static_cast<std::int8_t>(q1);
         if (lane == 0) { s_sc[warp] = *reinterpret_cast<const std::uint16_t*>(&sc_h); }
@@ -405,6 +409,7 @@ __global__ __launch_bounds__(256) void rocm_mailbox_allreduce_int8_g64_kernel(
             int q1            = __float2int_rn(v.y * inv);
             q0                = q0 < -127 ? -127 : (q0 > 127 ? 127 : q0);
             q1                = q1 < -127 ? -127 : (q1 > 127 ? 127 : q1);
+            local_u32[g * 32 + lane] = pack_wire_pair(q0, q1, sc_h);
             s_q[warp][lane * 2]     = static_cast<std::int8_t>(q0);
             s_q[warp][lane * 2 + 1] = static_cast<std::int8_t>(q1);
             __syncwarp();
@@ -425,7 +430,6 @@ __global__ __launch_bounds__(256) void rocm_mailbox_allreduce_int8_g64_kernel(
     __syncthreads();
     if (s_abort) { return; }
 
-    auto* local_mut_u32 = reinterpret_cast<std::uint32_t*>(local_buf);
     for (std::size_t ch = c_beg; ch < c_end; ++ch) {
         if (tid < 32) {
             reinterpret_cast<uint4*>(s_q)[tid] =
@@ -439,9 +443,7 @@ __global__ __launch_bounds__(256) void rocm_mailbox_allreduce_int8_g64_kernel(
         const std::int8_t b0  = s_q[warp][lane * 2];
         const std::int8_t b1  = s_q[warp][lane * 2 + 1];
         const std::size_t idx = g * 32 + static_cast<std::size_t>(lane);
-        const float2 a        = bf16x2_bits_to_float2(local_mut_u32[idx]);
-        local_mut_u32[idx]    = pack_bf16x2(fmaf(static_cast<float>(b0), rsc, a.x),
-                                            fmaf(static_cast<float>(b1), rsc, a.y));
+        local_u32[idx] = sum_wire_pairs(local_u32[idx], b0, b1, rsc);
         __syncthreads();
     }
 
@@ -458,9 +460,7 @@ __global__ __launch_bounds__(256) void rocm_mailbox_allreduce_int8_g64_kernel(
             const std::int8_t b0  = s_q[warp][lane * 2];
             const std::int8_t b1  = s_q[warp][lane * 2 + 1];
             const std::size_t idx = g * 32 + static_cast<std::size_t>(lane);
-            const float2 a        = bf16x2_bits_to_float2(local_mut_u32[idx]);
-            local_mut_u32[idx]    = pack_bf16x2(fmaf(static_cast<float>(b0), rsc, a.x),
-                                                fmaf(static_cast<float>(b1), rsc, a.y));
+            local_u32[idx] = sum_wire_pairs(local_u32[idx], b0, b1, rsc);
         }
     }
 
@@ -477,8 +477,8 @@ __global__ __launch_bounds__(256) void rocm_mailbox_allreduce_int8_g64_kernel(
 __global__ __launch_bounds__(256) void rocm_mailbox_allgather_bytes_kernel(
     std::uint8_t* __restrict__ dst_local, const std::uint8_t* __restrict__ src_local,
     std::uint8_t* __restrict__ dst_peer, std::uint8_t* __restrict__ send_ring,
-    const std::uint8_t* __restrict__ recv_ring, std::uint32_t* __restrict__ ready_flags,
-    std::uint32_t* __restrict__ done_flags, std::uint32_t* __restrict__ failed_flag,
+    const std::uint8_t* __restrict__ recv_ring, std::uint64_t* __restrict__ ready_flags,
+    std::uint64_t* __restrict__ done_flags, std::uint64_t* __restrict__ failed_flag,
     const std::uint64_t* __restrict__ seq_ptr, std::size_t send_bytes, std::size_t recv_bytes,
     std::size_t slot_stride_bytes, std::uint32_t ring_slots, int rank, int nblocks) {
     __shared__ std::uint64_t s_epoch;
@@ -494,15 +494,15 @@ __global__ __launch_bounds__(256) void rocm_mailbox_allgather_bytes_kernel(
     __syncthreads();
     if (s_abort) { return; }
 
-    const std::uint32_t epoch      = static_cast<std::uint32_t>(s_epoch);
+    const std::uint64_t epoch      = s_epoch;
     const std::uint32_t slot       = static_cast<std::uint32_t>((s_epoch - 1ULL) % ring_slots);
-    const std::uint32_t prev_epoch = (s_epoch > ring_slots) ? (epoch - ring_slots) : 0u;
+    const std::uint64_t prev_epoch = (s_epoch > ring_slots) ? (epoch - ring_slots) : 0u;
     const int peer                 = 1 - rank;
 
-    std::uint32_t* my_ready   = &ready_flags[rocm_flag_index(slot, rank, bid)];
-    std::uint32_t* peer_ready = &ready_flags[rocm_flag_index(slot, peer, bid)];
-    std::uint32_t* my_done    = &done_flags[rocm_flag_index(slot, rank, bid)];
-    std::uint32_t* peer_done  = &done_flags[rocm_flag_index(slot, peer, bid)];
+    std::uint64_t* my_ready   = &ready_flags[rocm_flag_index(slot, rank, bid)];
+    std::uint64_t* peer_ready = &ready_flags[rocm_flag_index(slot, peer, bid)];
+    std::uint64_t* my_done    = &done_flags[rocm_flag_index(slot, rank, bid)];
+    std::uint64_t* peer_done  = &done_flags[rocm_flag_index(slot, peer, bid)];
 
     if (prev_epoch > 0u) {
         if (tid == 0) {
@@ -688,6 +688,18 @@ PeerEvents::PeerEvents(const ExecutionContext& ec) {
 #endif
 }
 
+#if defined(NINFER_USE_ROCM)
+void PeerEvents::check_mailbox() const {
+    if (mailbox_ && !mailbox_->use_uva) {
+        const auto failed = __atomic_load_n(mailbox_->failed_flag, __ATOMIC_ACQUIRE);
+        if (failed != 0) {
+            throw std::runtime_error("ROCm TP2 collective timed out at generation " +
+                                     std::to_string(failed));
+        }
+    }
+}
+#endif
+
 PeerEvents::~PeerEvents() {
     for (std::array<cudaEvent_t, 2>* group : {&inputs_ready_, &pull_done_}) {
         for (cudaEvent_t& event : *group) {
@@ -780,8 +792,8 @@ void allreduce_sum(const std::array<Tensor, 2>& buffer, const std::array<Tensor,
                     CurrentDeviceGuard::set(local.device);
                     std::uint64_t* seq_ptr =
                         use_small ? mb->dev_seq_small[rank] : mb->dev_seq_large[rank];
-                    std::uint32_t* rdy = use_small ? mb->small_ready : mb->large_ready;
-                    std::uint32_t* dn  = use_small ? mb->small_done : mb->large_done;
+                    std::uint64_t* rdy = use_small ? mb->small_ready : mb->large_ready;
+                    std::uint64_t* dn  = use_small ? mb->small_done : mb->large_done;
                     rocm_bump_seq_kernel<<<1, 1, 0, local.stream>>>(seq_ptr);
                     std::uint8_t* send_ring =
                         use_small ? mb->small_payload[rank] : mb->large_payload[rank];
@@ -816,8 +828,8 @@ void allreduce_sum(const std::array<Tensor, 2>& buffer, const std::array<Tensor,
                 CurrentDeviceGuard::set(local.device);
                 std::uint64_t* seq_ptr =
                     use_small ? mb->dev_seq_small[rank] : mb->dev_seq_large[rank];
-                std::uint32_t* rdy = use_small ? mb->small_ready : mb->large_ready;
-                std::uint32_t* dn  = use_small ? mb->small_done : mb->large_done;
+                std::uint64_t* rdy = use_small ? mb->small_ready : mb->large_ready;
+                std::uint64_t* dn  = use_small ? mb->small_done : mb->large_done;
                 rocm_bump_seq_kernel<<<1, 1, 0, local.stream>>>(seq_ptr);
                 std::uint8_t* send_ring =
                     use_small ? mb->small_payload[rank] : mb->large_payload[rank];
@@ -921,8 +933,8 @@ void allgather_rows(const std::array<Tensor, 2>& destination, const std::array<T
                 CurrentDeviceGuard::set(local.device);
                 std::uint64_t* seq_ptr =
                     use_small ? mb->dev_seq_small[rank] : mb->dev_seq_large[rank];
-                std::uint32_t* rdy = use_small ? mb->small_ready : mb->large_ready;
-                std::uint32_t* dn  = use_small ? mb->small_done : mb->large_done;
+                std::uint64_t* rdy = use_small ? mb->small_ready : mb->large_ready;
+                std::uint64_t* dn  = use_small ? mb->small_done : mb->large_done;
                 rocm_bump_seq_kernel<<<1, 1, 0, local.stream>>>(seq_ptr);
                 std::uint8_t* send_ring =
                     use_small ? mb->small_payload[rank] : mb->large_payload[rank];

@@ -5,7 +5,8 @@
 
 #include "media/decode/decode.h"
 #include "targets/muse_glimmer_1_5/impl/config.h"
-#include "targets/muse_glimmer_1_5/impl/model.h"
+#include "targets/muse_glimmer_1_5/impl/frontend_data.h"
+#include "text/stream_utf8.h"
 
 #include <nlohmann/json.hpp>
 
@@ -112,6 +113,7 @@ void fill_vision_permutations(PreparedVisionItem& item) {
     const int wx = std::max(1, px / sf);
     const int wy = std::max(1, py / sf);
 
+    item.window_bounds.resize(static_cast<std::size_t>(n) * 2);
     item.sp_perm.resize(static_cast<std::size_t>(n));
     item.inv_perm.resize(static_cast<std::size_t>(n));
     item.pos_w.resize(static_cast<std::size_t>(n));
@@ -122,10 +124,14 @@ void fill_vision_permutations(PreparedVisionItem& item) {
         const int y_end = std::min(py, gy + wy);
         for (int gx = 0; gx < px; gx += wx) {
             const int x_end = std::min(px, gx + wx);
+            const int begin = out_idx;
+            const int end = begin + (x_end - gx) * (y_end - gy);
             for (int y = gy; y < y_end; ++y) {
                 for (int x = gx; x < x_end; ++x) {
                     const int raster = y * px + x;
                     item.sp_perm[static_cast<std::size_t>(out_idx)]  = raster;
+                    item.window_bounds[2 * out_idx] = begin;
+                    item.window_bounds[2 * out_idx + 1] = end;
                     item.inv_perm[static_cast<std::size_t>(raster)]  = out_idx;
                     item.pos_w[static_cast<std::size_t>(out_idx)]    = x + 1;
                     item.pos_h[static_cast<std::size_t>(out_idx)]    = y + 1;
@@ -162,11 +168,11 @@ PreparedVisionItem preprocess_media(const OwnedMedia& media) {
     const int src_w = std::max(1, frames[0].width);
     const int src_h = std::max(1, frames[0].height);
     // Target nominal max 896px side aligned to ps * ds * pf (matches clip.vision.image_size=896).
-    const double scale = std::min(1.0, 896.0 / static_cast<double>(std::max(src_w, src_h)));
+    const double scale = std::min(1.0, static_cast<double>(VisionConfig::max_image_side) / static_cast<double>(std::max(src_w, src_h)));
     int dst_w = std::max(align_px, static_cast<int>(std::round(src_w * scale / align_px)) * align_px);
     int dst_h = std::max(align_px, static_cast<int>(std::round(src_h * scale / align_px)) * align_px);
-    dst_w = std::min(dst_w, 896);
-    dst_h = std::min(dst_h, 896);
+    dst_w = std::min(dst_w, VisionConfig::max_image_side);
+    dst_h = std::min(dst_h, VisionConfig::max_image_side);
 
     item.width_px     = dst_w;
     item.height_px    = dst_h;
@@ -293,7 +299,7 @@ public:
         std::string line;
         std::uint32_t rank = 0;
         while (std::getline(ms, line)) {
-            if (line.empty() || line[0] == '#') { continue; }
+            if (line.empty()) { continue; }
             bpe_ranks.emplace(std::move(line), rank++);
         }
 
@@ -386,97 +392,128 @@ public:
     std::shared_ptr<const Frontend::Impl> fe;
     StopPolicy stop;
     OutputOptions opts;
-    ParseState state             = ParseState::InContent;
+    ParseState state;
     std::string header_buf;
+    std::string utf8_tail;
+    std::string stop_tail;
     std::uint32_t reasoning_toks = 0;
     PublishedOutput pending_pub;
 
     Impl(std::shared_ptr<const Frontend::Impl> frontend, StopPolicy caller_stop,
          OutputOptions output_opts, bool start_in_header)
         : fe(std::move(frontend)), stop(std::move(caller_stop)), opts(output_opts),
-          state(start_in_header ? ParseState::InHeader : ParseState::InContent) {
+          state(start_in_header && !opts.raw ? ParseState::InHeader : ParseState::InContent) {
         if (stop.include_model_defaults) {
             stop.token_ids.push_back(fe->eos_id);
             stop.token_ids.push_back(fe->eot_id);
         }
+        for (const auto& marker : stop.strings) {
+            std::string decoded;
+            if (marker.text.empty() ||
+                text::decode_utf8_prefix(marker.text, decoded) != marker.text.size() ||
+                decoded != marker.text) {
+                throw std::invalid_argument("stop strings must be non-empty UTF-8");
+            }
+        }
     }
 
-    bool is_stop_token(TokenId id) const {
-        return std::find(stop.token_ids.begin(), stop.token_ids.end(), id) != stop.token_ids.end();
+    OutputChannel channel() const noexcept {
+        return state == ParseState::InReasoning ? OutputChannel::Reasoning : OutputChannel::Content;
+    }
+
+    void publish(std::string_view bytes) {
+        if (bytes.empty()) { return; }
+        if (pending_pub.empty() || pending_pub.back().channel != channel()) {
+            pending_pub.push_back(OutputDelta{channel(), {}});
+        }
+        pending_pub.back().text.append(bytes);
+    }
+
+    // Keep only a possible marker prefix and an incomplete code point between rounds.
+    bool feed(std::string_view bytes, bool close = false) {
+        utf8_tail.append(bytes);
+        const auto consumed = text::decode_utf8_prefix(utf8_tail, stop_tail);
+        utf8_tail.erase(0, consumed);
+        if (close && !utf8_tail.empty()) {
+            stop_tail.append(text::kReplacementCharacter);
+            utf8_tail.clear();
+        }
+        std::size_t hold = 0;
+        std::size_t first = std::string::npos;
+        const StopString* match = nullptr;
+        for (const auto& marker : stop.strings) {
+            if (marker.channel != channel()) { continue; }
+            const auto pos = stop_tail.find(marker.text);
+            if (pos < first) {
+                first = pos;
+                match = &marker;
+            }
+            if (!close) {
+                hold = std::max(hold, text::longest_suffix_prefix(stop_tail, marker.text));
+            }
+        }
+        if (match != nullptr) {
+            publish(std::string_view(stop_tail).substr(0, first));
+            if (match->include_in_output) { publish(match->text); }
+            stop_tail.clear();
+            utf8_tail.clear();
+            return true;
+        }
+        const auto ready = stop_tail.size() - hold;
+        publish(std::string_view(stop_tail).substr(0, ready));
+        stop_tail.erase(0, ready);
+        return false;
+    }
+
+    bool consume(TokenId tok) {
+        if (opts.raw) { return feed(fe->decode_token(tok, opts.preserve_special_tokens)); }
+        if (tok == fe->eom_id || tok == fe->start_id || tok == fe->message_id ||
+            tok == fe->thought_start_id || tok == fe->thought_end_id) {
+            if (feed({}, true)) { return true; }
+            if (tok == fe->eom_id || tok == fe->start_id) {
+                state = ParseState::InHeader;
+            } else if (tok == fe->thought_start_id ||
+                       (tok == fe->message_id && header_buf.find("to=self") != std::string::npos)) {
+                state = ParseState::InReasoning;
+            } else {
+                state = ParseState::InContent;
+            }
+            header_buf.clear();
+            return false;
+        }
+        auto bytes = fe->decode_token(tok, opts.preserve_special_tokens);
+        if (state == ParseState::InHeader) {
+            header_buf += bytes;
+            if (header_buf.size() <= 64) { return false; }
+            bytes = std::exchange(header_buf, {});
+            state = ParseState::InContent;
+        }
+        if (state == ParseState::InReasoning) { ++reasoning_toks; }
+        return feed(bytes);
     }
 
     runtime::OutputDecision preview(std::span<const TokenId> tokens,
                                     std::uint32_t budget_remaining, FinishReason limit_reason) {
         pending_pub.clear();
         runtime::OutputDecision dec{};
-        std::string content_buf;
-        std::string reasoning_buf;
-
         for (TokenId tok : tokens) {
-            if (dec.accepted_tokens >= budget_remaining) {
-                dec.finish_reason = limit_reason;
-                break;
-            }
-            if (is_stop_token(tok)) {
-                dec.finish_reason = FinishReason::StopToken;
-                if (stop.publish_stop_token) {
-                    ++dec.accepted_tokens;
-                    content_buf += fe->decode_token(tok, true);
-                }
-                break;
-            }
+            if (dec.accepted_tokens == budget_remaining) { break; }
+            // The executor commits token IDs even when their text is withheld.
             ++dec.accepted_tokens;
-            if (!opts.raw) {
-                if (tok == fe->eom_id || tok == fe->start_id) {
-                    state = ParseState::InHeader;
-                    header_buf.clear();
-                    continue;
-                }
-                if (tok == fe->message_id) {
-                    if (header_buf.find("to=self") != std::string::npos) {
-                        state = ParseState::InReasoning;
-                    } else {
-                        state = ParseState::InContent;
-                    }
-                    header_buf.clear();
-                    continue;
-                }
-                if (tok == fe->thought_start_id) {
-                    state = ParseState::InReasoning;
-                    continue;
-                }
-                if (tok == fe->thought_end_id) {
-                    state = ParseState::InContent;
-                    continue;
-                }
+            if (std::find(stop.token_ids.begin(), stop.token_ids.end(), tok) != stop.token_ids.end()) {
+                const bool matched = stop.publish_stop_token && feed(fe->decode_token(tok, true));
+                dec.finish_reason = matched ? FinishReason::StopString : FinishReason::StopToken;
+                break;
             }
-            const std::string text = fe->decode_token(tok, opts.preserve_special_tokens);
-            if (!opts.raw && state == ParseState::InHeader) {
-                header_buf += text;
-                // Safety valve if model never emits <|message|>
-                if (header_buf.size() > 64) {
-                    content_buf += header_buf;
-                    header_buf.clear();
-                    state = ParseState::InContent;
-                }
-            } else if (!opts.raw && state == ParseState::InReasoning) {
-                ++reasoning_toks;
-                reasoning_buf += text;
-            } else {
-                content_buf += text;
-            }
-            if (dec.accepted_tokens >= budget_remaining) {
-                dec.finish_reason = limit_reason;
+            if (consume(tok)) {
+                dec.finish_reason = FinishReason::StopString;
                 break;
             }
         }
-
-        if (!reasoning_buf.empty()) {
-            pending_pub.push_back(OutputDelta{OutputChannel::Reasoning, std::move(reasoning_buf)});
+        if (!dec.finished() && dec.accepted_tokens == budget_remaining) {
+            dec.finish_reason = limit_reason;
         }
-        if (!content_buf.empty()) {
-            pending_pub.push_back(OutputDelta{OutputChannel::Content, std::move(content_buf)});
-        }
+        if (dec.finished() && feed({}, true)) { dec.finish_reason = FinishReason::StopString; }
         return dec;
     }
 };
@@ -513,9 +550,16 @@ Frontend& Frontend::operator=(const Frontend&)     = default;
 Frontend::Frontend(Frontend&&) noexcept            = default;
 Frontend& Frontend::operator=(Frontend&&) noexcept = default;
 Frontend::~Frontend()                              = default;
-Frontend::Frontend(std::shared_ptr<const Impl> impl) noexcept : impl_(std::move(impl)) {}
+Frontend::Frontend(const FrontendResources& resources, const EngineOptions& options)
+    : impl_(std::make_shared<Impl>(resources, options)) {}
 
 PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& /*control*/) const {
+    if (!input.options.tool_jsons.empty() ||
+        std::any_of(input.messages.begin(), input.messages.end(), [](const ChatMessage& msg) {
+            return !msg.tool_calls.empty() || !msg.tool_call_id.empty() || msg.role == ChatRole::Tool;
+        })) {
+        throw std::invalid_argument("Muse-Glimmer does not support tool definitions or tool history");
+    }
     const auto t0 = std::chrono::steady_clock::now();
     auto data     = std::make_unique<PreparedPromptData>();
     data->enable_thinking = input.options.enable_thinking;
@@ -627,6 +671,12 @@ std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl
 
 PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids,
                                         bool allow_prefix_identity) const {
+    if (token_ids.empty() ||
+        std::any_of(token_ids.begin(), token_ids.end(), [](TokenId id) {
+            return id < 0 || id >= TextConfig::vocab_size;
+        })) {
+        throw std::invalid_argument("Muse-Glimmer requires non-empty in-vocabulary token IDs");
+    }
     auto data                   = std::make_unique<PreparedPromptData>();
     data->token_ids             = std::move(token_ids);
     data->allow_prefix_identity = allow_prefix_identity;
@@ -658,12 +708,3 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
 const StopPolicy& Frontend::default_stop_policy() const noexcept { return impl_->default_stop; }
 
 } // namespace ninfer::targets::muse_glimmer_1_5::detail
-
-namespace ninfer::targets::muse_glimmer_1_5 {
-
-Package::Frontend Package::make_frontend(const LoadedModel& model, const EngineOptions& options) {
-    auto impl = std::make_shared<detail::Frontend::Impl>(model.impl().resources, options);
-    return Frontend(std::move(impl));
-}
-
-} // namespace ninfer::targets::muse_glimmer_1_5

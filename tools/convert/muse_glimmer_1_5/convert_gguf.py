@@ -9,8 +9,8 @@ Converts:
 into a single memory-mapped NInfer v2 (.ninfer) artifact optimized for AMD Radeon
 Wave32 Q4G64_F16S / W8G32_F16S RowSplit kernels and TP2 sharding (RDNA2/RDNA3/RDNA4).
 
-Memory footprint: streams one tensor at a time via mmap so conversion runs safely even
-on hosts with 8 GiB system RAM.
+Large matrices are converted in width-dependent row batches. Output is published
+atomically after the complete payload has been written and checked.
 """
 
 from __future__ import annotations
@@ -19,6 +19,8 @@ import argparse
 from dataclasses import dataclass
 import json
 import mmap
+import os
+import tempfile
 from pathlib import Path
 import struct
 import sys
@@ -35,6 +37,15 @@ NINFER_PREFIX = struct.Struct("<8sQ")
 PAYLOAD_ALIGNMENT = 4096
 PLANE_ALIGNMENT = 256
 K_ALIGNMENT = 128
+
+# Limit each decoded FP32 batch, leaving room for quantization intermediates.
+DECODE_BATCH_BYTES = 8 << 20
+
+
+def rows_per_batch(k: int) -> int:
+    if k <= 0:
+        raise ValueError("matrix width must be positive")
+    return max(1, DECODE_BATCH_BYTES // (align_up(k, K_ALIGNMENT) * 4))
 
 MODEL_ID = "meta-models/Muse-Glimmer-1.5-30B"
 WEIGHTS_ID = "groupwise-q4-rocm"
@@ -212,14 +223,14 @@ class GgufReader:
 
     def read_f32_rows(self, name: str, row_start: int, row_count: int) -> np.ndarray:
         """Stream-dequantize rows [row_start, row_start + row_count) of a 2D tensor without
-        allocating the full FP32 matrix (keeps peak RAM < 200 MiB on 202k x 6656 tables)."""
+        allocating the full FP32 matrix."""
         info = self.tensors[name]
         assert len(info.shape_rm) == 2
         n_rows, k = info.shape_rm
         assert 0 <= row_start <= row_start + row_count <= n_rows
         bs, ts = GGML_BLOCK_INFO[info.ggml_type]
         if k % bs != 0:
-            return self.read_f32(name)[row_start : row_start + row_count]
+            raise ValueError(f"{name}: row length {k} is not aligned to GGML block {bs}")
         row_bytes = (k // bs) * ts
         start = self.data_offset + info.rel_offset + row_start * row_bytes
         end = start + row_count * row_bytes
@@ -407,7 +418,7 @@ def dequantize_ggml(raw: np.ndarray, ggml_type: int, numel: int) -> np.ndarray:
 # ---- NInfer RowSplit Q4G64_F16S & W8G32_F16S Packers (Exact C++ Layout) -----
 
 
-def _pack_q4g64_chunk(w_chunk: np.ndarray, k_pad: int) -> tuple[bytes, bytes, float | None]:
+def _pack_q4g64_chunk(w_chunk: np.ndarray, k_pad: int) -> tuple[bytes, bytes, float]:
     n, k = w_chunk.shape
     groups = k_pad // 64
     if k_pad != k:
@@ -435,43 +446,40 @@ def _pack_q4g64_chunk(w_chunk: np.ndarray, k_pad: int) -> tuple[bytes, bytes, fl
     return packed.tobytes(), scales_f16.tobytes(), sqnr_db
 
 
-def stream_write_q4g64_rowsplit(
-    fp: Any,
-    row_iter: Iterator[np.ndarray],
-    n_rows: int,
-    k: int,
+def stream_write_rowsplit(
+    fp: Any, row_iter: Iterator[np.ndarray], n_rows: int, k: int, *, group_size: int
 ) -> float:
-    """Stream Plane 0 (packed nibbles) directly to fp chunk-by-chunk, then Plane 1 (FP16 scales)."""
+    """Write the two planes in bounded batches, padding only at plane boundaries."""
     k_pad = align_up(k, K_ALIGNMENT)
-    groups = k_pad // 64
-    base_len = n_rows * groups * 32
-    scale_len = n_rows * groups * 2
-    base_aligned = align_up(base_len, PLANE_ALIGNMENT)
-    scale_aligned = align_up(scale_len, PLANE_ALIGNMENT)
-
-    scale_chunks: list[bytes] = []
-    sqnr_first: float = 99.9
-    got_sqnr = False
-    written_base = 0
+    groups = k_pad // group_size
+    code_bytes = n_rows * groups * 32
+    scale_bytes = n_rows * groups * 2
+    start = fp.tell()
+    scale_start = start + align_up(code_bytes, PLANE_ALIGNMENT)
+    pack = _pack_q4g64_chunk if group_size == 64 else _pack_w8g32_chunk
+    rows = 0
+    sqnr_first = 99.9
     for chunk in row_iter:
-        b_bytes, s_bytes, sq = _pack_q4g64_chunk(chunk, k_pad)
-        fp.write(b_bytes)
-        written_base += len(b_bytes)
-        scale_chunks.append(s_bytes)
-        if not got_sqnr and sq is not None:
+        if chunk.shape[1] != k or rows + len(chunk) > n_rows:
+            raise ValueError("inconsistent row-split input shape")
+        codes, scales, sq = pack(chunk, k_pad)
+        if rows == 0:
             sqnr_first = sq
-            got_sqnr = True
-    assert written_base == base_len, f"base bytes mismatch: {written_base} != {base_len}"
-    if base_aligned > base_len:
-        fp.write(b"\x00" * (base_aligned - base_len))
-    written_scale = 0
-    for sc in scale_chunks:
-        fp.write(sc)
-        written_scale += len(sc)
-    assert written_scale == scale_len, f"scale bytes mismatch: {written_scale} != {scale_len}"
-    if scale_aligned > scale_len:
-        fp.write(b"\x00" * (scale_aligned - scale_len))
+        fp.seek(start + rows * groups * 32)
+        fp.write(codes)
+        fp.seek(scale_start + rows * groups * 2)
+        fp.write(scales)
+        rows += len(chunk)
+    if rows != n_rows:
+        raise ValueError(f"expected {n_rows} rows, got {rows}")
+    fp.write(b"\x00" * (align_up(scale_bytes, PLANE_ALIGNMENT) - scale_bytes))
     return sqnr_first
+
+
+def stream_write_q4g64_rowsplit(
+    fp: Any, row_iter: Iterator[np.ndarray], n_rows: int, k: int
+) -> float:
+    return stream_write_rowsplit(fp, row_iter, n_rows, k, group_size=64)
 
 
 def pack_q4g64_rowsplit(weight_f32: np.ndarray) -> tuple[bytes, float]:
@@ -525,11 +533,8 @@ def pack_q4g64_rowsplit(weight_f32: np.ndarray) -> tuple[bytes, float]:
     return bytes(buf), sqnr_db
 
 
-def pack_w8g32_rowsplit(weight_f32: np.ndarray) -> tuple[bytes, float]:
-    """Pack [N, K] float32 matrix into NInfer `W8G32_F16S` + `row-split-k128-v1`."""
-    assert weight_f32.ndim == 2
+def _pack_w8g32_chunk(weight_f32: np.ndarray, k_pad: int) -> tuple[bytes, bytes, float]:
     n, k = weight_f32.shape
-    k_pad = align_up(k, K_ALIGNMENT)
     groups = k_pad // 32
 
     if k_pad != k:
@@ -553,8 +558,12 @@ def pack_w8g32_rowsplit(weight_f32: np.ndarray) -> tuple[bytes, float]:
     err_pow = float(np.sum((ref_s - rec_s) ** 2))
     sqnr_db = 99.9 if err_pow <= 1e-30 else float(10.0 * np.log10(max(sig_pow, 1e-30) / err_pow))
 
-    base_bytes = q.tobytes()
-    scale_bytes = scales_f16.tobytes()
+    return q.tobytes(), scales_f16.tobytes(), sqnr_db
+
+
+def pack_w8g32_rowsplit(weight_f32: np.ndarray) -> tuple[bytes, float]:
+    k_pad = align_up(weight_f32.shape[1], K_ALIGNMENT)
+    base_bytes, scale_bytes, sqnr_db = _pack_w8g32_chunk(weight_f32, k_pad)
     base_aligned = align_up(len(base_bytes), PLANE_ALIGNMENT)
     scale_aligned = align_up(len(scale_bytes), PLANE_ALIGNMENT)
     buf = bytearray(base_aligned + scale_aligned)
@@ -581,10 +590,7 @@ class _PendingEntry:
 
 
 class StreamingNInferWriter:
-    """Two-pass streaming writer: reserves header space? Even cleaner:
-    Write payloads sequentially into a temp/direct file after computing exact byte sizes
-    OR pass 1 = plan exact directory (since every tensor size is deterministic from shape+format!),
-    pass 2 = write header + stream tensor payloads directly into final file (zero temp disk!)."""
+    """Plan the directory, then atomically publish a fully written sibling file."""
 
     def __init__(self, out_path: Path, model_id: str, weights_id: str) -> None:
         self.out_path = out_path
@@ -676,40 +682,22 @@ class StreamingNInferWriter:
         self.out_path.parent.mkdir(parents=True, exist_ok=True)
         sqnrs: list[float] = []
         t0 = time.monotonic()
-        with self.out_path.open("wb") as fp:
-            fp.write(NINFER_PREFIX.pack(NINFER_MAGIC, len(header_bytes)))
-            fp.write(header_bytes)
-            for idx, (entry, (mode, prod)) in enumerate(zip(self._entries, self._producers)):
-                target_off = payload_start + entry["offset"]
-                cur_pos = fp.tell()
-                if target_off > cur_pos:
-                    fp.write(b"\x00" * (target_off - cur_pos))
-                start_pos = fp.tell()
-                if mode == "stream":
-                    sqnr = prod(fp)
-                    written = fp.tell() - start_pos
-                    if written != entry["bytes"]:
-                        raise RuntimeError(
-                            f"{entry['name']}: expected {entry['bytes']} bytes, wrote {written}"
-                        )
-                else:
-                    data, sqnr = prod()
-                    if len(data) != entry["bytes"]:
-                        raise RuntimeError(
-                            f"{entry['name']}: expected {entry['bytes']} bytes, got {len(data)}"
-                        )
-                    fp.write(data)
-                if sqnr is not None:
-                    sqnrs.append(sqnr)
-                if verbose and ((idx + 1) % 50 == 0 or idx + 1 == len(self._entries)):
-                    elapsed = time.monotonic() - t0
-                    gb = fp.tell() / (1024**3)
-                    print(
-                        f"  [{idx + 1:4d}/{len(self._entries)}] {gb:5.2f} GiB written "
-                        f"({elapsed:5.1f}s) - {entry['name']}",
-                        flush=True,
-                    )
-            total_bytes = fp.tell()
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=self.out_path.parent, prefix=f".{self.out_path.name}.", suffix=".tmp",
+                delete=False,
+            ) as fp:
+                temporary = Path(fp.name)
+                total_bytes = self._write_payload(fp, header_bytes, payload_start, sqnrs, verbose, t0)
+                fp.flush()
+                if os.fstat(fp.fileno()).st_size != payload_start + cur:
+                    raise RuntimeError("unexpected final artifact size")
+                os.fsync(fp.fileno())
+            os.replace(temporary, self.out_path)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
         return {
             "total_bytes": total_bytes,
@@ -718,6 +706,43 @@ class StreamingNInferWriter:
             "mean_sqnr_db": float(np.mean(sqnrs)) if sqnrs else 99.9,
             "seconds": time.monotonic() - t0,
         }
+
+    def _write_payload(
+        self, fp: Any, header_bytes: bytes, payload_start: int, sqnrs: list[float], verbose: bool, t0: float
+    ) -> int:
+        fp.write(NINFER_PREFIX.pack(NINFER_MAGIC, len(header_bytes)))
+        fp.write(header_bytes)
+        for idx, (entry, (mode, prod)) in enumerate(zip(self._entries, self._producers)):
+            target_off = payload_start + entry["offset"]
+            cur_pos = fp.tell()
+            if target_off > cur_pos:
+                fp.write(b"\x00" * (target_off - cur_pos))
+            start_pos = fp.tell()
+            if mode == "stream":
+                sqnr = prod(fp)
+                written = fp.tell() - start_pos
+                if written != entry["bytes"]:
+                    raise RuntimeError(
+                        f"{entry['name']}: expected {entry['bytes']} bytes, wrote {written}"
+                    )
+            else:
+                data, sqnr = prod()
+                if len(data) != entry["bytes"]:
+                    raise RuntimeError(
+                        f"{entry['name']}: expected {entry['bytes']} bytes, got {len(data)}"
+                    )
+                fp.write(data)
+            if sqnr is not None:
+                sqnrs.append(sqnr)
+            if verbose and ((idx + 1) % 50 == 0 or idx + 1 == len(self._entries)):
+                elapsed = time.monotonic() - t0
+                gb = fp.tell() / (1024**3)
+                print(
+                    f"  [{idx + 1:4d}/{len(self._entries)}] {gb:5.2f} GiB written "
+                    f"({elapsed:5.1f}s) - {entry['name']}",
+                    flush=True,
+                )
+        return fp.tell()
 
 
 # ---- Muse-Glimmer 1.5 Conversion Plan ---------------------------------------
@@ -757,6 +782,10 @@ def convert_muse_glimmer_1_5(
     mmproj_gguf_path: Path | None = None,
     verbose: bool = True,
 ) -> dict[str, Any]:
+    for source in (text_gguf_path, dflash_gguf_path, mmproj_gguf_path):
+        if source is not None and (source.resolve() == out_path.resolve() or
+                                   (out_path.exists() and source.samefile(out_path))):
+            raise ValueError("output must be different from each input GGUF")
     with GgufReader(text_gguf_path) as text_r:
         arch = text_r.kv.get("general.architecture", "")
         if arch != "muse-glimmer":
@@ -861,13 +890,11 @@ def convert_muse_glimmer_1_5(
             writer.add_resource("tokenizer.merges.txt", merges_b)
             writer.add_resource("tokenizer.chat_template.jinja", tmpl_b)
 
-            # ---- Helpers for deferred chunked streaming producers (<200 MiB peak RAM!) ----
-            ROW_CHUNK = 2048
-
             def _iter_rows(reader: GgufReader, src_name: str) -> Iterator[np.ndarray]:
-                n_rows = reader.tensors[src_name].shape_rm[0]
-                for r0 in range(0, n_rows, ROW_CHUNK):
-                    yield reader.read_f32_rows(src_name, r0, min(ROW_CHUNK, n_rows - r0))
+                n_rows, width = reader.tensors[src_name].shape_rm
+                batch = rows_per_batch(width)
+                for r0 in range(0, n_rows, batch):
+                    yield reader.read_f32_rows(src_name, r0, min(batch, n_rows - r0))
 
             def _iter_rows_concat(
                 reader: GgufReader, src_a: str, src_b: str
@@ -906,16 +933,23 @@ def convert_muse_glimmer_1_5(
 
             def add_w8(dst_name: str, reader: GgufReader, src_name: str) -> None:
                 shape = reader.tensors[src_name].shape_rm
-                writer.add_tensor(
-                    dst_name,
-                    shape,
-                    "W8G32_F16S",
-                    "row-split-k128-v1",
-                    lambda r=reader, s=src_name: pack_w8g32_rowsplit(r.read_f32(s)),
+                writer.add_streaming_tensor(
+                    dst_name, shape, "W8G32_F16S", "row-split-k128-v1",
+                    lambda fp: stream_write_rowsplit(
+                        fp, _iter_rows(reader, src_name), *shape, group_size=32
+                    ),
                 )
 
             def add_bf16(dst_name: str, reader: GgufReader, src_name: str) -> None:
                 shape = reader.tensors[src_name].shape_rm
+                if len(shape) == 2:
+                    def write_bf16(fp: Any) -> None:
+                        for chunk in _iter_rows(reader, src_name):
+                            fp.write(pack_bf16_contiguous(chunk))
+                    writer.add_streaming_tensor(
+                        dst_name, shape, "BF16", "contiguous-le-v1", write_bf16
+                    )
+                    return
                 writer.add_tensor(
                     dst_name,
                     shape,

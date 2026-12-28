@@ -6,6 +6,29 @@ add_executable(ninfer_public_api_test test_public_api.cpp)
 target_include_directories(ninfer_public_api_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
 add_test(NAME ninfer_public_api_test COMMAND ninfer_public_api_test)
 
+if(NINFER_USE_ROCM)
+  add_executable(ninfer_muse_host_test test_muse_host.cpp
+    ${PROJECT_SOURCE_DIR}/src/targets/muse_glimmer_1_5/impl/frontend.cpp)
+  target_include_directories(ninfer_muse_host_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/src/targets/muse_glimmer_1_5/export ${PROJECT_SOURCE_DIR}/third_party)
+  add_test(NAME ninfer_muse_host_test COMMAND ninfer_muse_host_test)
+  add_test(NAME ninfer_muse_convert_test
+    COMMAND ${Python3_EXECUTABLE} -m unittest tools.convert.muse_glimmer_1_5.test_convert_gguf)
+  set_tests_properties(ninfer_muse_convert_test PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+  add_executable(ninfer_muse_mailbox_test test_muse_mailbox.cpp)
+  target_include_directories(ninfer_muse_mailbox_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/rocm_compat ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src)
+  target_link_libraries(ninfer_muse_mailbox_test PRIVATE ninfer_ops)
+  add_test(NAME ninfer_muse_mailbox_test COMMAND ninfer_muse_mailbox_test)
+  set_tests_properties(ninfer_muse_mailbox_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120
+    ENVIRONMENT "HSA_FORCE_FINE_GRAIN_PCIE=1;NINFER_ROCM_AR_MODE=mailbox;NINFER_ROCM_AR_INT8=1")
+  # The following suites depend on NVIDIA CUDA or Qwen operators.
+  if(NINFER_ROCM_MUSE_ONLY)
+    return()
+  endif()
+endif()
+
 function(ninfer_add_test name)
   cmake_parse_arguments(arg "NEEDS_SOURCE_DIR" "" "SOURCES;LIBRARIES" ${ARGN})
   add_executable(${name} ${arg_SOURCES})

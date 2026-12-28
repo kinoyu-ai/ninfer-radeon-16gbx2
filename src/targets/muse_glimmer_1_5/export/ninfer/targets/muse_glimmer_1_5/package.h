@@ -35,6 +35,7 @@ enum class WeightsProfile : std::uint8_t {
     GroupwiseQ4Rocm,
 };
 
+struct FrontendResources;
 struct PreparedPromptData;
 struct SequencePlanData;
 struct SequencePlannerData;
@@ -66,35 +67,7 @@ private:
     friend class Frontend;
 };
 
-class PublishedOutput {
-public:
-    using iterator       = std::array<OutputDelta, 2>::iterator;
-    using const_iterator = std::array<OutputDelta, 2>::const_iterator;
-
-    PublishedOutput()                                  = default;
-    PublishedOutput(const PublishedOutput&)            = default;
-    PublishedOutput& operator=(const PublishedOutput&) = default;
-    PublishedOutput(PublishedOutput&& other) noexcept  = default;
-    PublishedOutput& operator=(PublishedOutput&& other) noexcept = default;
-
-    [[nodiscard]] bool empty() const noexcept { return size_ == 0; }
-    [[nodiscard]] std::size_t size() const noexcept { return size_; }
-    [[nodiscard]] iterator begin() noexcept { return values_.begin(); }
-    [[nodiscard]] const_iterator begin() const noexcept { return values_.begin(); }
-    [[nodiscard]] iterator end() noexcept { return values_.begin() + size_; }
-    [[nodiscard]] const_iterator end() const noexcept { return values_.begin() + size_; }
-    [[nodiscard]] OutputDelta& back() noexcept { return values_[size_ - 1]; }
-    [[nodiscard]] const OutputDelta& back() const noexcept { return values_[size_ - 1]; }
-
-    void clear() noexcept { size_ = 0; }
-    void push_back(OutputDelta value) {
-        if (size_ < values_.size()) { values_[size_++] = std::move(value); }
-    }
-
-private:
-    std::array<OutputDelta, 2> values_{};
-    std::size_t size_ = 0;
-};
+using PublishedOutput = std::vector<OutputDelta>;
 
 class OutputSession {
 public:
@@ -123,6 +96,7 @@ private:
 
 class Frontend {
 public:
+    Frontend(const FrontendResources& resources, const EngineOptions& options);
     Frontend(const Frontend&);
     Frontend& operator=(const Frontend&);
     Frontend(Frontend&&) noexcept;
@@ -144,7 +118,6 @@ public:
 
 private:
     class Impl;
-    explicit Frontend(std::shared_ptr<const Impl> impl) noexcept;
     std::shared_ptr<const Impl> impl_;
 
     friend class OutputSession;

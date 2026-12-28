@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 from pathlib import Path
 import struct
@@ -17,6 +18,9 @@ from tools.convert.muse_glimmer_1_5.convert_gguf import (
     GGML_TYPE_Q8_0,
     NINFER_MAGIC,
     NINFER_PREFIX,
+    StreamingNInferWriter,
+    rows_per_batch,
+    stream_write_rowsplit,
     align_up,
     convert_muse_glimmer_1_5,
     dequantize_q4_k,
@@ -92,6 +96,48 @@ def _make_q4_k_bytes(rows: int, cols: int, rng: np.random.Generator) -> bytes:
 
 
 class TestMuseGlimmerConverter(unittest.TestCase):
+    def test_interrupted_output_is_never_published(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "weights.ninfer"
+            out.write_bytes(b"previous model")
+            writer = StreamingNInferWriter(out, "model", "weights")
+
+            def interrupt(fp):
+                fp.write(b"incomplete")
+                raise OSError("disk full")
+
+            writer.add_streaming_tensor("x", (128,), "BF16", "contiguous-le-v1", interrupt)
+            with self.assertRaisesRegex(OSError, "disk full"):
+                writer.write(verbose=False)
+            self.assertEqual(out.read_bytes(), b"previous model")
+            self.assertEqual(list(Path(tmp).iterdir()), [out])
+
+    def test_output_cannot_alias_any_input(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "input.gguf"
+            source.write_bytes(b"source")
+            alias = Path(tmp) / "output.ninfer"
+            alias.hardlink_to(source)
+            for args in ((source, alias), (source, source)):
+                with self.assertRaisesRegex(ValueError, "different"):
+                    convert_muse_glimmer_1_5(*args)
+            self.assertEqual(source.read_bytes(), b"source")
+
+    def test_multi_batch_plane_layout(self) -> None:
+        rng = np.random.default_rng(72)
+        for width in (193, 6656, 33280):
+            n = min(67, rows_per_batch(width) + 1)
+            weights = rng.standard_normal((n, width), dtype=np.float32)
+            weights[0] = 0
+            for group, oracle in ((64, pack_q4g64_rowsplit), (32, pack_w8g32_rowsplit)):
+                expected, _ = oracle(weights)
+                dest = io.BytesIO()
+                dest.write(b"prefix")
+                with np.errstate(divide="raise", invalid="raise"):
+                    stream_write_rowsplit(dest, iter((weights[:1], weights[1:-1], weights[-1:])),
+                                          n, width, group_size=group)
+                self.assertEqual(dest.getvalue(), b"prefix" + expected)
+
     def test_q4g64_roundtrip_exact_decoding(self) -> None:
         rng = np.random.default_rng(42)
         w = rng.standard_normal((16, 256)).astype(np.float32) * 0.5

@@ -9,7 +9,9 @@
 #if !defined(NINFER_ROCM_MUSE_ONLY)
 #include <ninfer/targets/qwen3_6/prepared_prompt.h>
 #endif
+#if defined(NINFER_USE_ROCM)
 #include <ninfer/targets/muse_glimmer_1_5/package.h>
+#endif
 
 #include <stdexcept>
 #include <string>
@@ -32,32 +34,6 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
     return resolved;
 }
 
-// The tp2 feature guard, now narrowed to DFlash alone.
-//
-// Every weight both speculative backends need is already SHARDED by the ShardPlan and
-// materialized per device, and the op-level split forms exist and are parity-tested. What decides
-// whether a backend is usable is therefore the RUNTIME wiring, not the load plan:
-//
-//   * MTP is wired. `TextContext::mtp_forward_{stem,tail}_tp2` compose the stem's row-parallel
-//     fc (over the two unpacked norm halves -- the pack is skipped entirely), the
-//     column-parallel packed attention projection at the shard geometry, the row-parallel output
-//     projection and the MTP post-mixer's column/row-parallel pair; the draft head is
-//     vocabulary-split with an allgather before the proposal argmax; the verify round records and
-//     folds the GDN state per device. `Variant::mtp_*` have array-of-2 split leaves.
-//   * DFlash is NOT wired. Its forward path still composes plain `ops::linear` /
-//     `ops::residual_add` over WHOLE-width tensors, so shard-shaped weights would either
-//     shape-mismatch or, where an extent happens to line up, silently compute half a layer.
-//
-// The blanket `--tp 2` throw that once hid both backends is gone; this check is deliberately
-// written as its own independent statement so that narrowing the guard again cannot silently take
-// DFlash's rejection with it.
-void require_supported_tp_features(const EngineOptions& options) {
-    if (options.tp <= 1) { return; }
-    // Target-level validation (layouts_impl.h for Qwen3.6; MuseGlimmer1_5 natively supports
-    // TP2 + DFlash2 + Vision!) owns per-target feature compatibility.
-    (void)options;
-}
-
 // Resolves EngineOptions.tp/.device/.devices into the device id list ExecutionContext should
 // construct. ExecutionContext itself validates that the ids exist, are DISTINCT, and share a
 // compute capability.
@@ -65,7 +41,6 @@ std::vector<int> resolve_execution_device_ids(const EngineOptions& options) {
     if (options.tp != 1 && options.tp != 2) {
         throw std::invalid_argument("EngineOptions.tp must be 1 or 2");
     }
-    require_supported_tp_features(options);
     if (options.devices.empty()) {
         if (options.tp != 1) {
             throw std::invalid_argument("--tp 2 requires an explicit --devices list");
@@ -89,6 +64,8 @@ class PreparedPrompt::Impl {
 public:
 #if defined(NINFER_ROCM_MUSE_ONLY)
     using TargetPrompt = std::variant<targets::muse_glimmer_1_5::Package::PreparedPrompt>;
+#elif !defined(NINFER_USE_ROCM)
+    using TargetPrompt = std::variant<targets::qwen3_6::PreparedPrompt>;
 #else
     using TargetPrompt =
         std::variant<targets::qwen3_6::PreparedPrompt, targets::muse_glimmer_1_5::Package::PreparedPrompt>;
@@ -206,15 +183,21 @@ GenerationResult GenerationHandle::wait(OutputSink* sink, const CancellationView
 
 class Engine::Impl {
 public:
+#if defined(NINFER_USE_ROCM)
     using ExecutorMuse = runtime::ConcurrentExecutor<targets::MuseGlimmer1_5Instance>;
-#if defined(NINFER_ROCM_MUSE_ONLY)
-    using Executor = std::variant<std::monostate, std::unique_ptr<ExecutorMuse>>;
-#else
+#endif
+#if !defined(NINFER_ROCM_MUSE_ONLY)
     using Executor27 = runtime::ConcurrentExecutor<targets::Qwen3_6_27BInstance>;
     using Executor35 = runtime::ConcurrentExecutor<targets::Qwen3_6_35BA3BInstance>;
-    using Executor =
-        std::variant<std::monostate, std::unique_ptr<Executor27>, std::unique_ptr<Executor35>,
-                     std::unique_ptr<ExecutorMuse>>;
+#endif
+#if defined(NINFER_ROCM_MUSE_ONLY)
+    using Executor = std::variant<std::monostate, std::unique_ptr<ExecutorMuse>>;
+#elif defined(NINFER_USE_ROCM)
+    using Executor = std::variant<std::monostate, std::unique_ptr<Executor27>,
+                                  std::unique_ptr<Executor35>, std::unique_ptr<ExecutorMuse>>;
+#else
+    using Executor = std::variant<std::monostate, std::unique_ptr<Executor27>,
+                                  std::unique_ptr<Executor35>>;
 #endif
 
     explicit Impl(EngineOptions engine_options)
@@ -229,16 +212,8 @@ public:
             [&](auto& target_ptr) -> Executor {
                 using Instance =
                     typename std::remove_reference_t<decltype(target_ptr)>::element_type;
-#if !defined(NINFER_ROCM_MUSE_ONLY)
-                if constexpr (std::is_same_v<Instance, targets::Qwen3_6_27BInstance>) {
-                    return std::make_unique<Executor27>(*target_ptr, options, device);
-                } else if constexpr (std::is_same_v<Instance, targets::Qwen3_6_35BA3BInstance>) {
-                    return std::make_unique<Executor35>(*target_ptr, options, device);
-                } else
-#endif
-                {
-                    return std::make_unique<ExecutorMuse>(*target_ptr, options, device);
-                }
+                return std::make_unique<runtime::ConcurrentExecutor<Instance>>(
+                    *target_ptr, options, device);
             },
             active);
     }

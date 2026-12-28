@@ -25,6 +25,7 @@ enum class TensorPlacement : std::uint8_t {
 // ops). `Replicated` means every device holds the whole object.
 enum class ShardAxis : std::uint8_t {
     Replicated,
+    PrimaryOnly, // Whole tensor on device zero, no peer copy.
     Rows,
     Columns,
 };

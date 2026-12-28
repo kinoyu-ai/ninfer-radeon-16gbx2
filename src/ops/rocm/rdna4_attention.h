@@ -45,10 +45,9 @@ void launch_dflash2_swa_d128(const Tensor& q, const Tensor& qk, const Tensor& qv
                              cudaStream_t stream, const std::int32_t* d_ctx_len = nullptr);
 
 // Vision ViT-G/14 bidirectional attention (D=96, H=16):
-//   window_tokens == 0 -> full global attention across all n_tok
-//   window_tokens > 0  -> block-diagonal window attention (each contiguous chunk of window_tokens)
+//   Optional [begin, end) bounds per query in sparse order. Null selects global attention.
 void launch_vision_attention_d96(const Tensor& q, const Tensor& k, const Tensor& v,
-                                 std::int32_t n_heads, std::int32_t window_tokens, float scale,
+                                 std::int32_t n_heads, const std::int32_t* window_bounds, float scale,
                                  Tensor& out, cudaStream_t stream);
 
 // Patch Conv2d / Temporal Conv3d (pt=2) + Bilinear 32x32 Pos Emb for Vision ViT-G/14:

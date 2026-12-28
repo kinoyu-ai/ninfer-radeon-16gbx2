@@ -19,6 +19,7 @@
 #include "ops/rocm/rdna4_attention.h"
 #include "ops/rocm/rdna4_kernels.h"
 #include "targets/muse_glimmer_1_5/impl/config.h"
+#include "targets/muse_glimmer_1_5/impl/sampling.h"
 #include "targets/muse_glimmer_1_5/impl/model.h"
 
 #include <cuda_bf16.h>
@@ -46,7 +47,6 @@ namespace ninfer::targets::muse_glimmer_1_5::detail {
 namespace {
 
 constexpr std::uint32_t kPageTokens = 64;
-constexpr std::int32_t kSampleTopK  = 64; // Matches Muse-Glimmer 1.5 default top_k=64
 
 std::size_t align256(std::size_t v) noexcept { return (v + 255u) & ~std::size_t{255u}; }
 
@@ -64,96 +64,6 @@ public:
 private:
     int prev_ = 0;
 };
-
-struct Cand {
-    float score;
-    TokenId id;
-};
-
-// Merge TP1/TP2 local top-K arrays for one token column and sample (exact greedy or top-k/top-p/min-p).
-TokenId sample_from_merged_topk(const std::int32_t* ids_r0, const float* sc_r0,
-                                const std::int32_t* ids_r1, const float* sc_r1, int k_per_rank,
-                                int tp, const ResolvedSamplingParameters& sp, std::mt19937_64& rng) {
-    Cand cands[128];
-    int n = 0;
-    for (int i = 0; i < k_per_rank; ++i) { cands[n++] = Cand{sc_r0[i], ids_r0[i]}; }
-    if (tp == 2) {
-        for (int i = 0; i < k_per_rank; ++i) { cands[n++] = Cand{sc_r1[i], ids_r1[i]}; }
-    }
-
-    if (sp.temperature <= 0.0F) {
-        int best = 0;
-        for (int i = 1; i < n; ++i) {
-            if (cands[i].score > cands[best].score ||
-                (cands[i].score == cands[best].score && cands[i].id < cands[best].id)) {
-                best = i;
-            }
-        }
-        return cands[best].id;
-    }
-
-    std::sort(cands, cands + n, [](const Cand& a, const Cand& b) {
-        return a.score > b.score || (a.score == b.score && a.id < b.id);
-    });
-    const int use_k = (sp.top_k > 0) ? std::min(n, sp.top_k) : std::min(n, kSampleTopK);
-    const float inv_t = 1.0f / sp.temperature;
-    const float max_v = cands[0].score * inv_t;
-
-    float probs[128];
-    float sum = 0.0f;
-    for (int i = 0; i < use_k; ++i) {
-        probs[i] = std::exp(cands[i].score * inv_t - max_v);
-        sum += probs[i];
-    }
-    const float inv_s = (sum > 0.0f) ? (1.0f / sum) : 1.0f;
-    for (int i = 0; i < use_k; ++i) { probs[i] *= inv_s; }
-
-    const float min_th = sp.min_p * probs[0];
-    int keep           = 1;
-    float cum          = probs[0];
-    for (int i = 1; i < use_k; ++i) {
-        if (sp.min_p > 0.0f && probs[i] < min_th) { break; }
-        if (sp.top_p < 1.0f && cum >= sp.top_p) { break; }
-        cum += probs[i];
-        keep = i + 1;
-    }
-    std::uniform_real_distribution<float> dist(0.0f, cum);
-    const float r = dist(rng);
-    float acc     = 0.0f;
-    for (int i = 0; i < keep; ++i) {
-        acc += probs[i];
-        if (r <= acc) { return cands[i].id; }
-    }
-    return cands[keep - 1].id;
-}
-
-// Merge TP1/TP2 top-16 candidates per position for DFlash2 Lattice Selector.
-void merge_topk_for_lattice(const std::int32_t* ids_r0, const float* sc_r0,
-                            const std::int32_t* ids_r1, const float* sc_r1, int B, int K, int tp,
-                            std::vector<std::int32_t>& out_ids, std::vector<float>& out_sc) {
-    out_ids.resize(static_cast<std::size_t>(K * B));
-    out_sc.resize(static_cast<std::size_t>(K * B));
-    if (tp == 1) {
-        std::memcpy(out_ids.data(), ids_r0, out_ids.size() * sizeof(std::int32_t));
-        std::memcpy(out_sc.data(), sc_r0, out_sc.size() * sizeof(float));
-        return;
-    }
-    for (int p = 0; p < B; ++p) {
-        int i0 = 0, i1 = 0;
-        const std::size_t base = static_cast<std::size_t>(p * K);
-        for (int o = 0; o < K; ++o) {
-            if (i1 >= K || (i0 < K && sc_r0[base + i0] >= sc_r1[base + i1])) {
-                out_ids[base + o] = ids_r0[base + i0];
-                out_sc[base + o]  = sc_r0[base + i0];
-                ++i0;
-            } else {
-                out_ids[base + o] = ids_r1[base + i1];
-                out_sc[base + o]  = sc_r1[base + i1];
-                ++i1;
-            }
-        }
-    }
-}
 
 } // namespace
 
@@ -225,7 +135,7 @@ SequencePlan SequencePlanner::finalize(std::uint32_t main_page_groups) && {
     plan->main_page_groups  = main_page_groups;
     plan->kv_capacity       = impl_->curve.resolved_tokens(main_page_groups);
     plan->max_concurrency   = impl_->options.max_concurrency;
-    plan->prefill_chunk     = std::min<std::uint32_t>(impl_->options.prefill_chunk, 1024);
+    plan->prefill_chunk     = std::min(impl_->options.prefill_chunk, TextConfig::max_prefill);
     plan->tp                = impl_->options.tp;
     plan->int8_kv           = impl_->int8_kv;
     plan->use_dflash        = (impl_->options.speculative.backend == SpeculativeBackend::DFlash);
@@ -267,6 +177,7 @@ struct KvLayerBuffer {
 };
 
 struct LaneState {
+    std::vector<std::uint32_t> generated_counts;
     bool active                  = false;
     bool retained                = false;
     PreparedPrompt prompt;
@@ -324,7 +235,9 @@ public:
     std::array<std::vector<std::array<KvLayerBuffer, TextConfig::full_attention_layers()>>, 2> full_kv;
 
     // TP-sharded DFlash2 cyclic KV cache on each rank (each rank owns 8/tp KV heads!)
-    std::array<std::array<KvLayerBuffer, DFlash2Config::layers>, 2> dflash_kv{};
+    std::array<std::vector<std::array<KvLayerBuffer, DFlash2Config::layers>>, 2> dflash_kv;
+    // The executor owns a single staged prefill lane. At most one item crosses its boundary.
+    Tensor vision_projection;
     std::array<Tensor, 2> dflash_captured_features; // [5*6656, max_capture_T] BF16 per rank
 
     // Persistent fixed-address buffers for graph-capturable T=1 decode & T=16 verify!
@@ -342,7 +255,7 @@ public:
 
     std::vector<GraphSlot> decode_graphs;
     std::vector<GraphSlot> verify_graphs;
-    GraphSlot dflash_graph;
+    std::vector<GraphSlot> dflash_graphs;
 
     std::vector<LaneState> lanes;
     std::vector<TokenId> batch_out_tokens;
@@ -361,6 +274,7 @@ public:
         lanes.resize(n_lanes);
         decode_graphs.resize(n_lanes);
         verify_graphs.resize(n_lanes);
+        if (plan.use_dflash) { dflash_graphs.resize(n_lanes); }
         const int kv_heads_r    = TextConfig::kv_heads / tp;
         const int df_kv_heads_r = DFlash2Config::kv_heads / tp;
         constexpr int B         = DFlash2Config::block_size; // 16
@@ -378,14 +292,20 @@ public:
             full_kv[static_cast<std::size_t>(rank)].resize(n_lanes);
             const DType kv_dt = plan.int8_kv ? DType::I8 : DType::BF16;
 
+            const int swa_capacity = TextConfig::swa_capacity(plan.prefill_chunk);
+            if (rank == 0 && plan.use_vision) {
+                constexpr int side = VisionConfig::max_image_side / VisionConfig::patch_size /
+                                     VisionConfig::merge_size;
+                vision_projection = seq.alloc(DType::BF16, {TextConfig::hidden, side * side});
+            }
             for (std::uint32_t l = 0; l < n_lanes; ++l) {
                 for (int i = 0; i < TextConfig::swa_attention_layers(); ++i) {
                     auto& b = swa_kv[static_cast<std::size_t>(rank)][l][static_cast<std::size_t>(i)];
-                    b.k     = seq.alloc(kv_dt, {TextConfig::head_dim, kv_heads_r, TextConfig::sliding_window});
-                    b.v     = seq.alloc(kv_dt, {TextConfig::head_dim, kv_heads_r, TextConfig::sliding_window});
+                    b.k     = seq.alloc(kv_dt, {TextConfig::head_dim, kv_heads_r, swa_capacity});
+                    b.v     = seq.alloc(kv_dt, {TextConfig::head_dim, kv_heads_r, swa_capacity});
                     if (plan.int8_kv) {
-                        b.k_scale = seq.alloc(DType::FP16, {2, kv_heads_r, TextConfig::sliding_window});
-                        b.v_scale = seq.alloc(DType::FP16, {2, kv_heads_r, TextConfig::sliding_window});
+                        b.k_scale = seq.alloc(DType::FP16, {2, kv_heads_r, swa_capacity});
+                        b.v_scale = seq.alloc(DType::FP16, {2, kv_heads_r, swa_capacity});
                     }
                 }
                 for (int i = 0; i < TextConfig::full_attention_layers(); ++i) {
@@ -418,13 +338,15 @@ public:
             d_ver_topk_sc[static_cast<std::size_t>(rank)]     = seq.alloc(DType::FP32, {kSampleTopK, VB});
 
             if (plan.use_dflash && model.has_dflash) {
-                for (int i = 0; i < DFlash2Config::layers; ++i) {
-                    dflash_kv[static_cast<std::size_t>(rank)][static_cast<std::size_t>(i)].k = seq.alloc(
-                        DType::BF16, {DFlash2Config::head_dim, df_kv_heads_r,
-                                      DFlash2Config::sliding_window});
-                    dflash_kv[static_cast<std::size_t>(rank)][static_cast<std::size_t>(i)].v = seq.alloc(
-                        DType::BF16, {DFlash2Config::head_dim, df_kv_heads_r,
-                                      DFlash2Config::sliding_window});
+                auto& lane_kv = dflash_kv[rank];
+                lane_kv.resize(n_lanes);
+                for (auto& layers : lane_kv) {
+                    for (auto& kv : layers) {
+                        kv.k = seq.alloc(DType::BF16, {DFlash2Config::head_dim, df_kv_heads_r,
+                                                      DFlash2Config::sliding_window});
+                        kv.v = seq.alloc(DType::BF16, {DFlash2Config::head_dim, df_kv_heads_r,
+                                                      DFlash2Config::sliding_window});
+                    }
                 }
                 dflash_captured_features[static_cast<std::size_t>(rank)] = seq.alloc(
                     DType::BF16, {DFlash2Config::feature_rows,
@@ -489,6 +411,9 @@ public:
         Tensor d_sp_perm  = ws.alloc(DType::I32, {n_tok});
         Tensor d_inv_perm = ws.alloc(DType::I32, {n_tok});
 
+        Tensor bounds = ws.alloc(DType::I32, {2, n_tok});
+        CUDA_CHECK(cudaMemcpyAsync(bounds.data, item.window_bounds.data(), bounds.bytes(),
+                                   cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(d_rgb.data, item.rgb_norm.data(),
                                    item.rgb_norm.size() * sizeof(float), cudaMemcpyHostToDevice,
                                    stream));
@@ -516,9 +441,6 @@ public:
             x = normed;
         }
 
-        const int wx        = std::max(1, item.patches_x / VisionConfig::sparse_factor);
-        const int wy        = std::max(1, item.patches_y / VisionConfig::sparse_factor);
-        const int win_toks  = wx * wy;
         const float v_scale = 1.0f / std::sqrt(static_cast<float>(hd));
 
         Tensor norm_buf = ws.alloc(DType::BF16, {H, n_tok});
@@ -543,8 +465,10 @@ public:
             Tensor k3 = k_buf.view({hd, heads, n_tok});
             Tensor v3 = v_buf.view({hd, heads, n_tok});
             Tensor o3 = att_buf.view({hd, heads, n_tok});
-            const int wt = VisionConfig::is_global_layer(il) ? 0 : win_toks;
-            ops::rocm::launch_vision_attention_d96(q3, k3, v3, heads, wt, v_scale, o3, stream);
+            const auto* windows = VisionConfig::is_global_layer(il)
+                                      ? nullptr
+                                      : static_cast<const std::int32_t*>(bounds.data);
+            ops::rocm::launch_vision_attention_d96(q3, k3, v3, heads, windows, v_scale, o3, stream);
             ops::rocm::launch_w8_linear(att_buf, vl.attn_o, norm_buf, stream);
             ops::add_bias(vl.attn_o_b, norm_buf, stream);
             ops::residual_add(norm_buf, x, stream);
@@ -660,7 +584,7 @@ public:
             const bool is_swa = TextConfig::is_swa_attention(il);
             const int kv_idx  = is_swa ? TextConfig::swa_attention_index(il)
                                        : TextConfig::full_attention_index(il);
-            const int kv_cap  = is_swa ? TextConfig::sliding_window
+            const int kv_cap  = is_swa ? TextConfig::swa_capacity(plan.prefill_chunk)
                                        : static_cast<int>(plan.kv_capacity);
             const int win_sz  = is_swa ? TextConfig::sliding_window : 0;
 
@@ -780,7 +704,8 @@ public:
     }
 
     // ---- TP2-Sharded DFlash2 Context Append + 100% GPU Lattice Walk --------
-    void dflash2_append_context(LaneState& ls, std::int32_t n_tokens, std::int32_t start_pos) {
+    void dflash2_append_context(std::uint32_t lane, std::int32_t n_tokens, std::int32_t start_pos) {
+        auto& ls = lanes[lane];
         if (!plan.use_dflash || !model.has_dflash || n_tokens <= 0) { return; }
         constexpr int H         = DFlash2Config::hidden;
         constexpr int HD        = DFlash2Config::head_dim;
@@ -820,7 +745,7 @@ public:
                     dummy_q, k_buf, dl.attn_q_norm, dl.attn_k_norm, d_pos, HD, 0, df_kv_heads_r,
                     DFlash2Config::rms_eps, DFlash2Config::rope_theta, true, dev.stream,
                     /*neox_rope=*/true);
-                auto& kv = dflash_kv[static_cast<std::size_t>(r)][static_cast<std::size_t>(il)];
+                auto& kv = dflash_kv[r][lane][il];
                 ops::rocm::launch_kv_append_d128(k_buf, v_buf, d_pos, kv.k, kv.v, nullptr, nullptr,
                                                  df_kv_heads_r, DFlash2Config::sliding_window, true,
                                                  false, dev.stream);
@@ -830,7 +755,7 @@ public:
     }
 
     // TP2-sharded 5-layer DFlash2 forward + 100% GPU-resident Lattice Walk (<4ms total!)
-    std::vector<TokenId> dflash2_draft_block(LaneState& ls, TokenId anchor_tok,
+    std::vector<TokenId> dflash2_draft_block(std::uint32_t lane, TokenId anchor_tok,
                                              std::uint32_t anchor_pos, std::uint32_t max_drafts) {
         static const bool df_emb_norm = (std::getenv("NINFER_DF_EMB_NORM") != nullptr &&
                                          std::strcmp(std::getenv("NINFER_DF_EMB_NORM"), "1") == 0);
@@ -862,7 +787,7 @@ public:
             h_pos[static_cast<std::size_t>(i)]  = static_cast<std::int32_t>(anchor_pos + i);
         }
 
-        const std::int32_t h_ctx_len = static_cast<std::int32_t>(ls.dflash_ctx_len);
+        const std::int32_t h_ctx_len = static_cast<std::int32_t>(lanes[lane].dflash_ctx_len);
         for (int r = 0; r < tp; ++r) {
             const auto& dev = *execution.dev[static_cast<std::size_t>(r)];
             ScopedDev sd(dev.device);
@@ -875,7 +800,7 @@ public:
         }
 
         // Capture & replay ALL 5 TP2 DFlash2 layers + LM Head + Top-16 + Selector Gate as a HIP Graph!
-        run_with_graph(dflash_graph, true, [&] {
+        run_with_graph(dflash_graphs[lane], true, [&] {
             for (int r = 0; r < tp; ++r) {
                 const auto& dev = *execution.dev[static_cast<std::size_t>(r)];
                 ScopedDev sd(dev.device);
@@ -916,8 +841,7 @@ public:
                         df_qh, df_kvh, DFlash2Config::rms_eps, DFlash2Config::rope_theta, true,
                         dev.stream, /*neox_rope=*/!df_no_neox);
 
-                    const auto& kv =
-                        dflash_kv[static_cast<std::size_t>(r)][static_cast<std::size_t>(il)];
+                    const auto& kv = dflash_kv[r][lane][il];
                     Tensor att_v = d_df_att[static_cast<std::size_t>(r)].view({HD, df_qh, B});
                     ops::rocm::launch_dflash2_swa_d128(
                         d_df_q[static_cast<std::size_t>(r)].view({HD, df_qh, B}),
@@ -1028,22 +952,51 @@ public:
         CUDA_CHECK(cudaMemcpyAsync(h_drafts.data(), d_df_drafts.data, (B - 1) * sizeof(std::int32_t),
                                    cudaMemcpyDeviceToHost, dev0.stream));
         dev0.synchronize();
+        if (peer_events) { peer_events->check_mailbox(); }
 
         const int n_draft = std::min<int>(B - 1, static_cast<int>(max_drafts));
         return std::vector<TokenId>(h_drafts.begin(), h_drafts.begin() + n_draft);
+    }
+
+    void synchronize_collectives() {
+        for (int r = 0; r < tp; ++r) {
+            ScopedDev sd(execution.dev[r]->device);
+            execution.dev[r]->synchronize();
+        }
+        if (peer_events) { peer_events->check_mailbox(); }
     }
 
     // ---- Fetch Distributed Top-K and Sample 1..T Tokens --------------------
     std::vector<TokenId> fetch_and_sample_topk(std::uint32_t lane, std::int32_t n_tok,
                                                std::int32_t top_k,
                                                const std::array<Tensor, 2>& d_topk_ids,
-                                               const std::array<Tensor, 2>& d_topk_sc) {
+                                               const std::array<Tensor, 2>& d_topk_sc,
+                                               const std::array<Tensor, 2>& logits,
+                                               std::span<const TokenId> drafts = {}) {
+        auto& ls = lanes[lane];
+        const auto& sp = ls.exec_opts.sampling;
+        const bool full = needs_full_scores(sp);
+        std::vector<std::uint16_t> host_logits;
+        if (full || logit_capture_enabled) {
+            host_logits.resize(static_cast<std::size_t>(n_tok) * TextConfig::vocab_size);
+            const auto row_bytes = TextConfig::vocab_size * sizeof(std::uint16_t);
+            const auto shard_bytes = row_bytes / tp;
+            for (int r = 0; r < tp; ++r) {
+                const auto& dev = *execution.dev[r];
+                ScopedDev sd(dev.device);
+                CUDA_CHECK(cudaMemcpy2DAsync(host_logits.data() + r * (TextConfig::vocab_size / tp),
+                                             row_bytes, logits[r].data, shard_bytes, shard_bytes,
+                                             n_tok, cudaMemcpyDeviceToHost, dev.stream));
+            }
+        }
+
         std::array<std::vector<std::int32_t>, 2> h_ids;
         std::array<std::vector<float>, 2> h_sc;
         const std::size_t cnt = static_cast<std::size_t>(top_k) * static_cast<std::size_t>(n_tok);
         for (int r = 0; r < tp; ++r) {
             const auto& dev = *execution.dev[static_cast<std::size_t>(r)];
             ScopedDev sdr(dev.device);
+            if (full) { continue; }
             h_ids[static_cast<std::size_t>(r)].resize(cnt);
             h_sc[static_cast<std::size_t>(r)].resize(cnt);
             CUDA_CHECK(cudaMemcpyAsync(h_ids[static_cast<std::size_t>(r)].data(),
@@ -1054,16 +1007,32 @@ public:
                                        d_topk_sc[static_cast<std::size_t>(r)].data,
                                        cnt * sizeof(float), cudaMemcpyDeviceToHost, dev.stream));
         }
-        for (int r = 0; r < tp; ++r) { execution.dev[static_cast<std::size_t>(r)]->synchronize(); }
+        synchronize_collectives();
 
-        std::vector<TokenId> out(static_cast<std::size_t>(n_tok));
+        std::vector<TokenId> out;
+        out.reserve(n_tok);
         for (int t = 0; t < n_tok; ++t) {
             const std::size_t off = static_cast<std::size_t>(t * top_k);
-            out[static_cast<std::size_t>(t)] = sample_from_merged_topk(
-                h_ids[0].data() + off, h_sc[0].data() + off,
-                tp == 2 ? (h_ids[1].data() + off) : nullptr,
-                tp == 2 ? (h_sc[1].data() + off) : nullptr, top_k, tp,
-                lanes[lane].exec_opts.sampling, lanes[lane].rng);
+            TokenId token;
+            if (full) {
+                token = sample_full_scores(
+                    std::span<const std::uint16_t>(host_logits).subspan(
+                        static_cast<std::size_t>(t) * TextConfig::vocab_size, TextConfig::vocab_size),
+                    ls.generated_counts, sp, ls.rng);
+            } else {
+                token = sample_from_merged_topk(
+                    h_ids[0].data() + off, h_sc[0].data() + off,
+                    tp == 2 ? h_ids[1].data() + off : nullptr,
+                    tp == 2 ? h_sc[1].data() + off : nullptr, top_k, tp, sp, ls.rng);
+            }
+            out.push_back(token);
+            if (!ls.generated_counts.empty()) { ++ls.generated_counts[token]; }
+            // A rejected suffix must consume neither RNG draws nor frequency counts.
+            if (t < static_cast<int>(drafts.size()) && token != drafts[t]) { break; }
+        }
+        if (logit_capture_enabled) {
+            host_logits.resize(out.size() * TextConfig::vocab_size);
+            last_logits_bf16 = std::move(host_logits);
         }
         return out;
     }
@@ -1077,31 +1046,54 @@ public:
         }();
         if (plan.use_graphs && allow_graph && !gs.attempted && (tp == 1 || env_tp2_graphs)) {
             gs.attempted = true;
+            std::array<cudaGraph_t, 2> graphs{};
+            std::array<bool, 2> capturing{};
             try {
                 for (int r = 0; r < tp; ++r) {
-                    const auto& dev = *execution.dev[static_cast<std::size_t>(r)];
+                    const auto& dev = *execution.dev[r];
                     ScopedDev sd(dev.device);
                     CUDA_CHECK(cudaStreamBeginCapture(dev.stream, cudaStreamCaptureModeThreadLocal));
+                    capturing[r] = true;
                 }
                 body();
+                // End both captures before instantiating either executable.
                 for (int r = 0; r < tp; ++r) {
-                    const auto& dev = *execution.dev[static_cast<std::size_t>(r)];
+                    const auto& dev = *execution.dev[r];
                     ScopedDev sd(dev.device);
-                    cudaGraph_t raw_g = nullptr;
-                    CUDA_CHECK(cudaStreamEndCapture(dev.stream, &raw_g));
-                    cudaGraphExec_t exec = nullptr;
-                    const cudaError_t ie = cudaGraphInstantiate(&exec, raw_g, 0);
-                    (void)cudaGraphDestroy(raw_g);
-                    if (ie != cudaSuccess) {
-                        gs.reset();
-                        throw std::runtime_error(cudaGetErrorString(ie));
-                    }
-                    gs.raw_execs[static_cast<std::size_t>(r)] = exec;
+                    CUDA_CHECK(cudaStreamEndCapture(dev.stream, &graphs[r]));
+                    capturing[r] = false;
+                }
+                for (int r = 0; r < tp; ++r) {
+                    ScopedDev sd(execution.dev[r]->device);
+                    CUDA_CHECK(cudaGraphInstantiate(&gs.raw_execs[r], graphs[r], 0));
+                    CUDA_CHECK(cudaGraphDestroy(graphs[r]));
+                    graphs[r] = nullptr;
                 }
                 gs.valid = true;
             } catch (const std::exception& e) {
+                bool recovered = true;
+                for (int r = 0; r < tp; ++r) {
+                    const auto& dev = *execution.dev[r];
+                    ScopedDev sd(dev.device);
+                    if (capturing[r]) {
+                        cudaGraph_t abandoned = nullptr;
+                        (void)cudaStreamEndCapture(dev.stream, &abandoned);
+                        if (abandoned) { (void)cudaGraphDestroy(abandoned); }
+                    }
+                    if (graphs[r]) { (void)cudaGraphDestroy(graphs[r]); }
+                    if (gs.raw_execs[r]) {
+                        (void)cudaGraphExecDestroy(gs.raw_execs[r]);
+                        gs.raw_execs[r] = nullptr;
+                    }
+                    cudaStreamCaptureStatus status{};
+                    if (cudaStreamIsCapturing(dev.stream, &status) != cudaSuccess ||
+                        status != cudaStreamCaptureStatusNone) {
+                        recovered = false;
+                    }
+                    (void)cudaGetLastError();
+                }
+                if (!recovered) { throw; }
                 std::fprintf(stderr, "[ninfer-rocm] HIP Graph fallback to eager (%s)\n", e.what());
-                gs.reset();
             }
         }
 
@@ -1131,7 +1123,7 @@ public:
                                   d_dec_ar_staging, d_dec_topk_ids, d_dec_topk_sc, kSampleTopK,
                                   false, plan.use_dflash, false);
         });
-        return fetch_and_sample_topk(lane, 1, kSampleTopK, d_dec_topk_ids, d_dec_topk_sc)[0];
+        return fetch_and_sample_topk(lane, 1, kSampleTopK, d_dec_topk_ids, d_dec_topk_sc, d_dec_logits_part)[0];
     }
 
     // ---- Engine Program Interface Methods ----------------------------------
@@ -1146,7 +1138,7 @@ public:
         const std::uint32_t start = ls.cursor;
         const bool is_last        = (start + chunk >= total);
         auto t0                   = std::chrono::steady_clock::now();
-
+        double vision_elapsed = 0.0;
         std::array<DeviceArena::Scope, 2> scopes{
             workspace_arena[0]->scope(),
             tp == 2 ? workspace_arena[1]->scope() : workspace_arena[0]->scope()};
@@ -1201,9 +1193,10 @@ public:
                 if (vi_end <= start || vi_beg >= start + chunk) { continue; }
                 const auto& dev0 = *execution.dev[0];
                 ScopedDev sd(dev0.device);
-                Tensor vis_proj =
-                    workspace_arena[0]->alloc(DType::BF16, {TextConfig::hidden, vi.n_out_tokens});
-                encode_vision_item(vi, vis_proj, *workspace_arena[0], dev0.stream);
+                Tensor vis_proj = vision_projection.slice(1, 0, vi.n_out_tokens);
+                if (vi_beg >= start) {
+                    encode_vision_item(vi, vis_proj, *workspace_arena[0], dev0.stream);
+                }
                 const std::size_t ov_beg = std::max<std::size_t>(vi_beg, start);
                 const std::size_t ov_end = std::min<std::size_t>(vi_end, start + chunk);
                 const std::size_t n_copy = ov_end - ov_beg;
@@ -1229,8 +1222,10 @@ public:
                     dev1.synchronize();
                 }
             }
-            ls.timings.vision_seconds +=
-                std::chrono::duration<double>(std::chrono::steady_clock::now() - tv0).count();
+            if (tp == 1) { execution.primary().synchronize(); }
+            vision_elapsed = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - tv0).count();
+            ls.timings.vision_seconds += vision_elapsed;
         }
 
         forward_text_and_topk(lane, static_cast<std::int32_t>(chunk), d_toks, d_pos, d_hid, d_lp,
@@ -1238,29 +1233,33 @@ public:
                               false);
 
         if (plan.use_dflash && model.has_dflash) {
-            dflash2_append_context(ls, static_cast<std::int32_t>(chunk),
+            dflash2_append_context(lane, static_cast<std::int32_t>(chunk),
                                    static_cast<std::int32_t>(ls.seq_pos));
         }
 
         ls.cursor += chunk;
         ls.seq_pos += chunk;
-        ls.timings.prefill_seconds +=
-            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
         runtime::PrefillStepResult res{};
         res.summary.prompt_tokens   = total;
-        res.processed_prompt_tokens = ls.cursor;
+        res.processed_prompt_tokens = chunk;
         res.complete                = is_last;
 
         if (is_last) {
-            const TokenId first_tok = fetch_and_sample_topk(lane, 1, kSampleTopK, d_tids, d_tsc)[0];
+            const TokenId first_tok = fetch_and_sample_topk(lane, 1, kSampleTopK, d_tids, d_tsc, d_lp)[0];
             ls.last_token           = first_tok;
             ls.has_last_token       = true;
             ls.prefill_emitted      = {first_tok};
             res.round.tokens        = ls.prefill_emitted;
             ls.timings.first_token_seconds =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - ls.t_start).count();
+        } else {
+            // Charge each chunk to its owner before the executor interleaves another lane.
+            synchronize_collectives();
         }
+        ls.timings.prefill_seconds +=
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() -
+            vision_elapsed;
         return res;
     }
 
@@ -1278,7 +1277,7 @@ public:
             auto& ls                 = lanes[lane];
             const auto t0            = std::chrono::steady_clock::now();
             const std::uint32_t rem  = budgets[bi].generated_tokens_remaining;
-            if (rem == 0) { continue; }
+            if (rem == 0) { throw std::logic_error("cannot decode an exhausted lane"); }
 
             if (plan.use_dflash && model.has_dflash && rem >= 2) {
                 static const bool prof = (std::getenv("NINFER_ROCM_PROFILE") != nullptr &&
@@ -1287,7 +1286,7 @@ public:
                 const auto tp0         = std::chrono::steady_clock::now();
                 const std::uint32_t max_d =
                     std::min<std::uint32_t>(static_cast<std::uint32_t>(VB - 1), rem - 1);
-                const auto drafts  = dflash2_draft_block(ls, ls.last_token, ls.seq_pos, max_d);
+                const auto drafts  = dflash2_draft_block(lane, ls.last_token, ls.seq_pos, max_d);
                 const auto tp1     = std::chrono::steady_clock::now();
                 const int verify_T = 1 + static_cast<int>(drafts.size());
 
@@ -1327,25 +1326,14 @@ public:
                 });
 
                 const auto sampled =
-                    fetch_and_sample_topk(lane, verify_T, kSampleTopK, d_ver_topk_ids, d_ver_topk_sc);
+                    fetch_and_sample_topk(lane, verify_T, kSampleTopK, d_ver_topk_ids, d_ver_topk_sc,
+                                          d_ver_logits_part, drafts);
                 const auto tp2 = std::chrono::steady_clock::now();
 
-                int accepted_drafts = 0;
-                std::vector<TokenId> emitted;
-                emitted.reserve(static_cast<std::size_t>(verify_T));
-                for (int i = 0; i < verify_T; ++i) {
-                    const TokenId target_tok = sampled[static_cast<std::size_t>(i)];
-                    emitted.push_back(target_tok);
-                    if (i < static_cast<int>(drafts.size()) &&
-                        target_tok == drafts[static_cast<std::size_t>(i)]) {
-                        ++accepted_drafts;
-                    } else {
-                        break;
-                    }
-                }
-
+                const auto& emitted = sampled;
+                const int accepted_drafts = static_cast<int>(emitted.size()) - 1;
                 const int committed = static_cast<int>(emitted.size());
-                dflash2_append_context(ls, committed, static_cast<std::int32_t>(ls.seq_pos));
+                dflash2_append_context(lane, committed, static_cast<std::int32_t>(ls.seq_pos));
                 if (prof) {
                     for (int r = 0; r < tp; ++r) { execution.dev[static_cast<std::size_t>(r)]->synchronize(); }
                     const auto tp3 = std::chrono::steady_clock::now();
@@ -1406,8 +1394,11 @@ RequestBasePlan Program::plan_request_base(const PreparedPrompt& prompt,
     auto d                 = std::make_unique<RequestBasePlanData>();
     d->exec_opts           = options;
     const std::uint32_t pt = prompt.summary().prompt_tokens;
-    const std::uint32_t avail =
-        (impl_->plan.max_context > pt) ? (impl_->plan.max_context - pt) : 0u;
+    if (pt >= impl_->plan.max_context) {
+        throw RequestError(RequestErrorKind::ContextLengthExceeded,
+                           "Muse-Glimmer prompt leaves no room for generation");
+    }
+    const std::uint32_t avail = impl_->plan.max_context - pt;
     d->summary.prompt_tokens           = pt;
     d->summary.requested_output_tokens = options.requested_output_tokens;
     d->summary.effective_output_tokens = std::min(options.requested_output_tokens, avail);
@@ -1418,7 +1409,9 @@ RequestBasePlan Program::plan_request_base(const PreparedPrompt& prompt,
     d->summary.admission.active_lanes  = 1;
     d->summary.admission.main_kv_pages =
         (pt + d->summary.effective_output_tokens + kPageTokens - 1) / kPageTokens;
-    d->summary.service_work_quanta = pt + d->summary.effective_output_tokens;
+    const auto chunk = impl_->plan.prefill_chunk;
+    d->summary.service_work_quanta =
+        (pt + chunk - 1) / chunk + d->summary.effective_output_tokens - 1;
     return RequestBasePlan(std::move(d));
 }
 
@@ -1457,6 +1450,9 @@ runtime::PrefillStepResult Program::start_prefill_lane(std::uint32_t lane, Prepa
     ls.prompt    = std::move(prompt);
     ls.exec_opts = plan.impl_->exec_opts;
     ls.rng       = std::mt19937_64(ls.exec_opts.sampling.seed);
+    if (needs_full_scores(ls.exec_opts.sampling)) {
+        ls.generated_counts.assign(TextConfig::vocab_size, 0);
+    }
     ls.t_start   = std::chrono::steady_clock::now();
     return impl_->advance_prefill(lane);
 }
@@ -1527,7 +1523,10 @@ void Program::reset_memory_peaks() noexcept {
     }
 }
 
-void Program::enable_logits_capture(bool enabled) { impl_->logit_capture_enabled = enabled; }
+void Program::enable_logits_capture(bool enabled) {
+    impl_->logit_capture_enabled = enabled;
+    impl_->last_logits_bf16.clear();
+}
 std::span<const std::uint16_t> Program::last_round_logits_bf16() const noexcept {
     return impl_->last_logits_bf16;
 }
@@ -1542,6 +1541,13 @@ namespace ninfer::targets::muse_glimmer_1_5 {
 Package::SequencePlanner Package::make_sequence_planner(DeviceContext& /*device*/,
                                                         const EngineOptions& options,
                                                         WeightsProfile /*weights_profile*/) {
+    if (options.prefill_chunk == 0 || options.max_context > detail::TextConfig::native_context) {
+        throw std::invalid_argument("invalid Muse-Glimmer prefill chunk or context limit");
+    }
+    if (options.speculative.backend == SpeculativeBackend::Mtp ||
+        options.speculative.draft_tokens >= detail::DFlash2Config::block_size) {
+        throw std::invalid_argument("Muse-Glimmer supports DFlash with up to 15 drafts");
+    }
     auto data     = std::make_unique<detail::SequencePlannerData>();
     data->options = options;
     data->int8_kv = (options.kv_cache == KvCacheStorage::Int8Group64);
@@ -1553,12 +1559,14 @@ Package::SequencePlanner Package::make_sequence_planner(DeviceContext& /*device*
 
     const std::size_t swa_per_lane =
         static_cast<std::size_t>(detail::TextConfig::swa_attention_layers()) * 2u *
-        static_cast<std::size_t>(kv_heads_r) * detail::TextConfig::sliding_window *
+        static_cast<std::size_t>(kv_heads_r) * detail::TextConfig::swa_capacity(options.prefill_chunk) *
         (detail::TextConfig::head_dim * elem_b + sc_b);
     data->swa_bytes = detail::align256(swa_per_lane * options.max_concurrency + (96ULL << 20));
 
-    data->df_bytes = (options.speculative.backend == SpeculativeBackend::DFlash)
-                         ? (256ULL << 20)
+    const std::size_t draft_kv_per_lane = detail::DFlash2Config::layers * 2ULL *
+        (detail::DFlash2Config::kv_size / tp) * detail::DFlash2Config::sliding_window * 2ULL;
+    data->df_bytes = options.speculative.backend == SpeculativeBackend::DFlash
+                         ? (256ULL << 20) + draft_kv_per_lane * options.max_concurrency
                          : 0ULL;
 
     data->ws_bytes = options.enable_vision ? (512ULL << 20) : (256ULL << 20);

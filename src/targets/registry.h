@@ -6,7 +6,9 @@
 #include <ninfer/targets/qwen3_6_27b/package.h>
 #include <ninfer/targets/qwen3_6_35b_a3b/package.h>
 #endif
+#if defined(NINFER_USE_ROCM)
 #include <ninfer/targets/muse_glimmer_1_5/package.h>
+#endif
 
 #include <memory>
 #include <variant>
@@ -22,7 +24,9 @@ namespace targets {
 using Qwen3_6_27B     = qwen3_6_27b::Package;
 using Qwen3_6_35BA3B  = qwen3_6_35b_a3b::Package;
 #endif
+#if defined(NINFER_USE_ROCM)
 using MuseGlimmer1_5  = muse_glimmer_1_5::Package;
+#endif
 
 #if !defined(NINFER_ROCM_MUSE_ONLY)
 struct LoadedQwen3_6_27B {
@@ -86,6 +90,7 @@ struct Qwen3_6_35BA3BInstance {
 };
 #endif
 
+#if defined(NINFER_USE_ROCM)
 struct LoadedMuseGlimmer1_5 {
     std::unique_ptr<MuseGlimmer1_5::LoadedModel> model;
     MuseGlimmer1_5::Frontend frontend;
@@ -115,9 +120,12 @@ struct MuseGlimmer1_5Instance {
     MuseGlimmer1_5Instance(const MuseGlimmer1_5Instance&)            = delete;
     MuseGlimmer1_5Instance& operator=(const MuseGlimmer1_5Instance&) = delete;
 };
-
+#endif
 #if defined(NINFER_ROCM_MUSE_ONLY)
 using ActiveTarget = std::variant<std::unique_ptr<MuseGlimmer1_5Instance>>;
+#elif !defined(NINFER_USE_ROCM)
+using ActiveTarget = std::variant<std::unique_ptr<Qwen3_6_27BInstance>,
+                                  std::unique_ptr<Qwen3_6_35BA3BInstance>>;
 #else
 using ActiveTarget =
     std::variant<std::unique_ptr<Qwen3_6_27BInstance>, std::unique_ptr<Qwen3_6_35BA3BInstance>,

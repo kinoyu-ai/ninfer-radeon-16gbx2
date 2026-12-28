@@ -459,8 +459,9 @@ __global__ __launch_bounds__(128, 2) void gqa_wmma_t16_d128_kernel(
 #if defined(__gfx1200__) || defined(__gfx1201__)
 #pragma unroll
         for (int dc = 0; dc < 8; ++dc) {
-            const attn_bf16x8_t vf = *reinterpret_cast<const attn_bf16x8_t*>(
-                &my_kv[(dc * 16 + w_row) * 18 + khalf * 8]);
+            // The transposed tile has a 36-byte pitch, not vector alignment.
+            attn_bf16x8_t vf;
+            __builtin_memcpy(&vf, &my_kv[(dc * 16 + w_row) * 18 + khalf * 8], sizeof(vf));
             o_acc[dc] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(vf, p_bf16, o_acc[dc]);
         }
 #endif
@@ -655,8 +656,9 @@ __global__ __launch_bounds__(128, 2) void dflash2_swa_wmma_t16_kernel(
 #if defined(__gfx1200__) || defined(__gfx1201__)
 #pragma unroll
         for (int dc = 0; dc < 8; ++dc) {
-            const attn_bf16x8_t vf = *reinterpret_cast<const attn_bf16x8_t*>(
-                &my_kv[(dc * 16 + w_row) * 18 + khalf * 8]);
+            // The transposed tile has a 36-byte pitch, not vector alignment.
+            attn_bf16x8_t vf;
+            __builtin_memcpy(&vf, &my_kv[(dc * 16 + w_row) * 18 + khalf * 8], sizeof(vf));
             o_acc[dc] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(vf, p_bf16, o_acc[dc]);
         }
 #endif
@@ -779,7 +781,7 @@ __global__ __launch_bounds__(128, 4) void dflash2_swa_d128_kernel(
 __global__ __launch_bounds__(128) void vision_attention_d96_kernel(
     const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ k,
     const __nv_bfloat16* __restrict__ v, __nv_bfloat16* __restrict__ out, std::int32_t n_tok,
-    std::int32_t n_heads, std::int32_t window_tokens, float scale) {
+    std::int32_t n_heads, const std::int32_t* window_bounds, float scale) {
     // 1 Wave32 per query head; 32 lanes * 3 dims = 96 head_dim exact!
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -794,8 +796,8 @@ __global__ __launch_bounds__(128) void vision_attention_d96_kernel(
     const float q1          = __bfloat162float(qp[1]) * scale;
     const float q2          = __bfloat162float(qp[2]) * scale;
 
-    const int k_beg = (window_tokens > 0) ? ((tok / window_tokens) * window_tokens) : 0;
-    const int k_end = (window_tokens > 0) ? i_min(n_tok, k_beg + window_tokens) : n_tok;
+    const int k_beg = window_bounds ? window_bounds[2 * tok] : 0;
+    const int k_end = window_bounds ? window_bounds[2 * tok + 1] : n_tok;
 
     float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f;
     float m_max = -1e30f;
@@ -994,14 +996,14 @@ void launch_dflash2_swa_d128(const Tensor& q, const Tensor& qk, const Tensor& qv
 }
 
 void launch_vision_attention_d96(const Tensor& q, const Tensor& k, const Tensor& v,
-                                 std::int32_t n_heads, std::int32_t window_tokens, float scale,
+                                 std::int32_t n_heads, const std::int32_t* window_bounds, float scale,
                                  Tensor& out, cudaStream_t stream) {
     const std::int32_t n_tok = q.ne[2];
     const dim3 grid(static_cast<unsigned>(div_up(n_heads, 4)), static_cast<unsigned>(n_tok), 1u);
     vision_attention_d96_kernel<<<grid, 128, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(q.data), static_cast<const __nv_bfloat16*>(k.data),
         static_cast<const __nv_bfloat16*>(v.data), static_cast<__nv_bfloat16*>(out.data), n_tok,
-        n_heads, window_tokens, scale);
+        n_heads, window_bounds, scale);
     CUDA_CHECK(cudaGetLastError());
 }
 

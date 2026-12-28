@@ -258,6 +258,7 @@ Qwen3_6_35BA3BInstance::Qwen3_6_35BA3BInstance(std::unique_ptr<LoadedQwen3_6_35B
 Qwen3_6_35BA3BInstance::~Qwen3_6_35BA3BInstance() = default;
 #endif
 
+#if defined(NINFER_USE_ROCM)
 LoadedMuseGlimmer1_5::LoadedMuseGlimmer1_5(
     std::unique_ptr<MuseGlimmer1_5::LoadedModel> stable_model, const EngineOptions& options)
     : model(std::move(stable_model)), frontend(MuseGlimmer1_5::make_frontend(*model, options)) {}
@@ -275,7 +276,7 @@ MuseGlimmer1_5Instance::MuseGlimmer1_5Instance(std::unique_ptr<LoadedMuseGlimmer
                                              execution)) {}
 
 MuseGlimmer1_5Instance::~MuseGlimmer1_5Instance() = default;
-
+#endif
 ConstructedTarget construct_target(const EngineOptions& options, ExecutionContext& execution) {
     validate_options(options);
     if (execution.tp != options.tp) {
@@ -299,10 +300,12 @@ ConstructedTarget construct_target(const EngineOptions& options, ExecutionContex
             options, execution, reader, load_start, Qwen3_6_35BA3B::target_key);
     }
 #endif
+#if defined(NINFER_USE_ROCM)
     if (identity.model_id == MuseGlimmer1_5::model_id) {
         return construct_registered<MuseGlimmer1_5, LoadedMuseGlimmer1_5, MuseGlimmer1_5Instance>(
             options, execution, reader, load_start, MuseGlimmer1_5::target_key);
     }
+#endif
     throw std::runtime_error("artifact identity '" + identity.model_id + "/" + identity.weights_id +
                              "' has no registered target for this device");
 }

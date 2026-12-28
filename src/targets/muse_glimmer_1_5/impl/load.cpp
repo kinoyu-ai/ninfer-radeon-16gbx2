@@ -192,8 +192,10 @@ artifact::ShardPlacement muse_tp2_shard_resolver(std::string_view name) {
         if (name.ends_with(".mlp.down")) { return split_cols_half(DFlash2Config::intermediate); }
     }
 
-    // Replicated: embeddings, norms, DFlash2, Vision (DFlash2 & Vision execute on rank 0;
-    // small footprint ~1.5GB + ~1.0GB fits easily in RX 9060 XT 16GB alongside 7.8GB text shard).
+    // Only the projected embeddings are broadcast to the other rank.
+    if (name.starts_with("vision.")) {
+        return ShardPlacement{.axis = ShardAxis::PrimaryOnly, .device_ranges = {}};
+    }
     ShardPlacement rep;
     rep.axis = ShardAxis::Replicated;
     return rep;
@@ -516,6 +518,10 @@ Package::construct_loaded_model(LoadPlan&& plan, artifact::MaterializedArtifact&
 
     m->materialized = std::move(materialized);
     return std::unique_ptr<LoadedModel>(new LoadedModel(std::move(m)));
+}
+
+Package::Frontend Package::make_frontend(const LoadedModel& model, const EngineOptions& options) {
+    return Frontend(model.impl().resources, options);
 }
 
 } // namespace ninfer::targets::muse_glimmer_1_5

@@ -9,6 +9,10 @@
 // executes on" is already a property of its DeviceContext and a second, disagreeing stream story
 // would break the ordering guarantees documented below.
 //
+// ROCm defaults to a mapped host mailbox with system-scope ready/done flags.
+// Call check_mailbox() after stream synchronization before using results. The
+// event protocol below applies to CUDA and the optional ROCm UVA transport.
+//
 // TRANSPORT. Payloads move with cudaMemcpyAsync(cudaMemcpyDeviceToDevice) over unified virtual
 // addresses, which every 64-bit Linux CUDA context has: a device pointer already names its
 // device, so this one entry point expresses a cross-device transfer as well as a local one. When
@@ -136,6 +140,8 @@ public:
     }
 
 #if defined(NINFER_USE_ROCM)
+    // Check at the host synchronization boundary before consuming a collective result.
+    void check_mailbox() const;
     [[nodiscard]] RocmMailboxState* rocm_mailbox() const noexcept { return mailbox_.get(); }
 #endif
 
@@ -159,7 +165,11 @@ private:
  * must not overlap `buffer[r]`; it receives the peer's contribution and its contents after the
  * call are unspecified. Rank r's stream is the only stream that ever touches `staging[r]`.
  *
- * The oracle evaluates `ideal` in FP64 from the represented BF16 inputs; the observable BF16
+ * With the ROCm INT8 mailbox, eligible inputs (at least 32768 elements and a
+ * multiple of 64) are both quantized per 64-element group with an FP16 scale.
+ * Both ranks sum the two reconstructed values and round once to BF16.
+ *
+ * For the unquantized transport, the oracle evaluates `ideal` in FP64 from the represented BF16 inputs; the observable BF16
  * output is that value rounded once to BF16 storage, and the local combine is the qualified
  * residual_add computation body (FP32 accumulation of the two BF16 operands, one
  * round-to-nearest-even on store). The Op holds no persistent state and allocates nothing.

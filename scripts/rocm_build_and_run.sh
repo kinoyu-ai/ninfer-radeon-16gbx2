@@ -41,7 +41,7 @@ Commands:
 
   convert <text.gguf> <output.ninfer> [dflash.gguf] [mmproj.gguf]
       Stream-convert Unsloth Muse-Glimmer-1.5 GGUF(s) into a single .ninfer v2 artifact.
-      Low RAM (<200 MiB peak) via chunked mmap streaming.
+      Reserve space for a complete temporary artifact in the output directory.
 
   run <artifact.ninfer> [extra ninfer args...]
       Run CLI with TP2 (devices 0,1) + INT8 KV + DFlash2.
@@ -55,7 +55,7 @@ Environment overrides:
   BUILD_DIR=...          CMake build directory (default: ./build)
   TP=2                   Tensor parallel degree (1 or 2)
   DEVICES=0,1            ROCm device indices for TP2
-  MAX_CTX=262144         Max context length (up to 262144 native, 1M KV pool auto)
+  MAX_CTX=...            Per-request context limit (run: 4096, serve: 262144)
   KV_DTYPE=int8          KV cache storage (int8 or bf16)
   SPEC=dflash            Speculative decoding backend (dflash or none)
   DRAFT_TOKENS=15        DFlash2 draft tokens per round (1..15)

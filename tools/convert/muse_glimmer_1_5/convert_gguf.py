@@ -420,7 +420,7 @@ def _pack_q4g64_chunk(w_chunk: np.ndarray, k_pad: int) -> tuple[bytes, bytes, fl
     amax = np.max(np.abs(wg), axis=2)
     scales_f16 = np.where(amax > 0.0, amax / 7.0, 0.0).astype(np.float16)
     scales_f32 = scales_f16.astype(np.float32)
-    inv_scale = np.where(scales_f32 > 0.0, 1.0 / scales_f32, 0.0)
+    inv_scale = np.divide(1.0, scales_f32, out=np.zeros_like(scales_f32), where=scales_f32 > 0.0)
     q = np.clip(np.rint(wg * inv_scale[:, :, None]), -8, 7).astype(np.int8)
 
     sample_rows = min(n, 64)
@@ -500,7 +500,7 @@ def pack_q4g64_rowsplit(weight_f32: np.ndarray) -> tuple[bytes, float]:
     amax = np.max(np.abs(wg), axis=2)  # [n, groups]
     scales_f16 = np.where(amax > 0.0, amax / 7.0, 0.0).astype(np.float16)
     scales_f32 = scales_f16.astype(np.float32)
-    inv_scale = np.where(scales_f32 > 0.0, 1.0 / scales_f32, 0.0)
+    inv_scale = np.divide(1.0, scales_f32, out=np.zeros_like(scales_f32), where=scales_f32 > 0.0)
 
     q = np.clip(np.rint(wg * inv_scale[:, :, None]), -8, 7).astype(np.int8)
     # Sample SQNR on first <= 64 rows for conversion quality telemetry
@@ -542,7 +542,7 @@ def pack_w8g32_rowsplit(weight_f32: np.ndarray) -> tuple[bytes, float]:
     amax = np.max(np.abs(wg), axis=2)
     scales_f16 = np.where(amax > 0.0, amax / 127.0, 0.0).astype(np.float16)
     scales_f32 = scales_f16.astype(np.float32)
-    inv_scale = np.where(scales_f32 > 0.0, 1.0 / scales_f32, 0.0)
+    inv_scale = np.divide(1.0, scales_f32, out=np.zeros_like(scales_f32), where=scales_f32 > 0.0)
 
     q = np.clip(np.rint(wg * inv_scale[:, :, None]), -127, 127).astype(np.int8)
 

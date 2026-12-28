@@ -2,8 +2,11 @@
 
 #include "ninfer/types.h"
 #include "runtime/engine/request_memory.h"
+#if !defined(NINFER_ROCM_MUSE_ONLY)
 #include <ninfer/targets/qwen3_6_27b/package.h>
 #include <ninfer/targets/qwen3_6_35b_a3b/package.h>
+#endif
+#include <ninfer/targets/muse_glimmer_1_5/package.h>
 
 #include <memory>
 #include <variant>
@@ -15,9 +18,13 @@ struct ExecutionContext;
 
 namespace targets {
 
-using Qwen3_6_27B    = qwen3_6_27b::Package;
-using Qwen3_6_35BA3B = qwen3_6_35b_a3b::Package;
+#if !defined(NINFER_ROCM_MUSE_ONLY)
+using Qwen3_6_27B     = qwen3_6_27b::Package;
+using Qwen3_6_35BA3B  = qwen3_6_35b_a3b::Package;
+#endif
+using MuseGlimmer1_5  = muse_glimmer_1_5::Package;
 
+#if !defined(NINFER_ROCM_MUSE_ONLY)
 struct LoadedQwen3_6_27B {
     std::unique_ptr<Qwen3_6_27B::LoadedModel> model;
     Qwen3_6_27B::Frontend frontend;
@@ -77,9 +84,45 @@ struct Qwen3_6_35BA3BInstance {
     Qwen3_6_35BA3BInstance(const Qwen3_6_35BA3BInstance&)            = delete;
     Qwen3_6_35BA3BInstance& operator=(const Qwen3_6_35BA3BInstance&) = delete;
 };
+#endif
 
+struct LoadedMuseGlimmer1_5 {
+    std::unique_ptr<MuseGlimmer1_5::LoadedModel> model;
+    MuseGlimmer1_5::Frontend frontend;
+
+    LoadedMuseGlimmer1_5(std::unique_ptr<MuseGlimmer1_5::LoadedModel> stable_model,
+                         const EngineOptions& options);
+    ~LoadedMuseGlimmer1_5();
+
+    LoadedMuseGlimmer1_5(const LoadedMuseGlimmer1_5&)            = delete;
+    LoadedMuseGlimmer1_5& operator=(const LoadedMuseGlimmer1_5&) = delete;
+};
+
+struct MuseGlimmer1_5Instance {
+    using Package = MuseGlimmer1_5;
+
+    std::unique_ptr<LoadedMuseGlimmer1_5> loaded;
+    runtime::KvCapacityResolution kv_capacity_resolution;
+    runtime::RequestMemory request_memory;
+    const std::uint32_t capacity;
+    std::unique_ptr<MuseGlimmer1_5::Program> program;
+
+    MuseGlimmer1_5Instance(std::unique_ptr<LoadedMuseGlimmer1_5> stable_loaded,
+                           runtime::KvCapacityResolution resolution,
+                           MuseGlimmer1_5::SequencePlan sequence_plan, ExecutionContext& execution);
+    ~MuseGlimmer1_5Instance();
+
+    MuseGlimmer1_5Instance(const MuseGlimmer1_5Instance&)            = delete;
+    MuseGlimmer1_5Instance& operator=(const MuseGlimmer1_5Instance&) = delete;
+};
+
+#if defined(NINFER_ROCM_MUSE_ONLY)
+using ActiveTarget = std::variant<std::unique_ptr<MuseGlimmer1_5Instance>>;
+#else
 using ActiveTarget =
-    std::variant<std::unique_ptr<Qwen3_6_27BInstance>, std::unique_ptr<Qwen3_6_35BA3BInstance>>;
+    std::variant<std::unique_ptr<Qwen3_6_27BInstance>, std::unique_ptr<Qwen3_6_35BA3BInstance>,
+                 std::unique_ptr<MuseGlimmer1_5Instance>>;
+#endif
 
 struct ConstructedTarget {
     ActiveTarget active;

@@ -33,6 +33,30 @@ static_assert(alignof(Nvfp4QuantizedK16) == 8);
 
 __device__ __forceinline__ void
 pack_nvfp4_e2m1x16(const float2 (&values)[8], std::uint32_t& codes_lo, std::uint32_t& codes_hi) {
+#if defined(NINFER_USE_ROCM)
+    auto encode_e2m1 = [](float x) -> std::uint8_t {
+        const std::uint8_t sign = (x < 0.0f) ? 8u : 0u;
+        const float ax          = fabsf(x);
+        std::uint8_t mag        = 0u;
+        if (ax >= 5.0f) { mag = 7u; }
+        else if (ax >= 3.5f) { mag = 6u; }
+        else if (ax >= 2.5f) { mag = 5u; }
+        else if (ax >= 1.75f) { mag = 4u; }
+        else if (ax >= 1.25f) { mag = 3u; }
+        else if (ax >= 0.75f) { mag = 2u; }
+        else if (ax >= 0.25f) { mag = 1u; }
+        return static_cast<std::uint8_t>(sign | mag);
+    };
+    std::uint8_t b[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        b[i] = static_cast<std::uint8_t>(encode_e2m1(values[i].x) | (encode_e2m1(values[i].y) << 4));
+    }
+    codes_lo = static_cast<std::uint32_t>(b[0]) | (static_cast<std::uint32_t>(b[1]) << 8) |
+               (static_cast<std::uint32_t>(b[2]) << 16) | (static_cast<std::uint32_t>(b[3]) << 24);
+    codes_hi = static_cast<std::uint32_t>(b[4]) | (static_cast<std::uint32_t>(b[5]) << 8) |
+               (static_cast<std::uint32_t>(b[6]) << 16) | (static_cast<std::uint32_t>(b[7]) << 24);
+#else
     asm volatile("{\n"
                  ".reg .b8 b0;\n"
                  ".reg .b8 b1;\n"
@@ -58,6 +82,7 @@ pack_nvfp4_e2m1x16(const float2 (&values)[8], std::uint32_t& codes_lo, std::uint
                    "f"(values[2].x), "f"(values[2].y), "f"(values[3].x), "f"(values[3].y),
                    "f"(values[4].x), "f"(values[4].y), "f"(values[5].x), "f"(values[5].y),
                    "f"(values[6].x), "f"(values[6].y), "f"(values[7].x), "f"(values[7].y));
+#endif
 }
 
 __device__ __forceinline__ Nvfp4QuantizedK16 quantize_nvfp4_k16(const __nv_bfloat16* source,

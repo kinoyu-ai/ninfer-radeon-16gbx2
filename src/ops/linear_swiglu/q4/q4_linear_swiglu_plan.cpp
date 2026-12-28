@@ -4,6 +4,9 @@
 #include "ninfer/ops/silu_mul.h"
 #include "core/layout.h"
 #include "ops/linear_swiglu/q4/q4_linear_swiglu_kernels.h"
+#if defined(NINFER_USE_ROCM)
+#include "ops/rocm/rdna4_kernels.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -57,6 +60,12 @@ constexpr bool catalog_is_closed() noexcept {
 static_assert(catalog_is_closed(), "Q4 LinearSwiGLU routes must be exact, contiguous, and closed");
 
 bool supported_shape(const Q4LinearSwiGluProblem& problem) noexcept {
+#if defined(NINFER_USE_ROCM)
+    if (problem.output_rows > 0 && problem.gate_up_rows == problem.output_rows * 2 &&
+        problem.k > 0 && (problem.k % 64) == 0 && problem.padded_k >= problem.k) {
+        return true;
+    }
+#endif
     return problem.gate_up_rows == kShape.gate_up_rows &&
            problem.output_rows == kShape.output_rows && problem.k == kShape.k &&
            problem.padded_k == kShape.padded_k;
@@ -148,6 +157,12 @@ std::size_t q4_linear_swiglu_capacity_workspace_bytes(std::int32_t gate_up_rows,
 
 void q4_linear_swiglu_execute_plan(const Q4LinearSwiGluPlan& plan, const Tensor& x, const Weight& w,
                                    Tensor& out, WorkspaceArena& ws, cudaStream_t stream) {
+#if defined(NINFER_USE_ROCM)
+    (void)plan;
+    (void)ws;
+    ninfer::ops::rocm::launch_q4_linear_swiglu(x, w, out, stream);
+    return;
+#endif
     const Q4LinearSwiGluProblem problem{w.n, out.ne[0], x.ne[0], w.padded_shape[1], x.ne[1]};
     const Q4LinearSwiGluPlan resolved = q4_linear_swiglu_resolve_plan(problem);
     if (resolved.schedule != plan.schedule || resolved.workspace_bytes != plan.workspace_bytes) {

@@ -153,8 +153,8 @@ std::string serve_usage_text(const char* argv0) {
            "server flags and request fields override individual values.\n"
            "       --greedy forces temperature 0 (exact argmax).\n"
            "       --tp selects the tensor-parallel degree (default 1); --tp 2 splits the model "
-           "across two GPUs and requires --devices; it supports --spec mtp but not --spec "
-           "dflash, and not --vision.\n"
+           "across two GPUs and requires --devices (Muse-Glimmer-1.5 on ROCm supports --spec "
+           "dflash and --vision at --tp 2; Qwen3.6/3.8 27B supports --spec mtp).\n"
            "       --devices lists one device id per --tp rank, e.g. --devices 1 for --tp 1, or "
            "--devices 0,1 for --tp 2. When given together with --device they must agree on the "
            "primary device.\n"
@@ -383,9 +383,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         throw std::invalid_argument("--prefill-chunk must be a positive multiple of 128");
     }
     product::validate_speculative_cli_options(options.speculative);
-    if (options.speculative.backend == SpeculativeBackend::DFlash && options.enable_vision) {
-        throw std::invalid_argument("--spec dflash cannot be combined with --vision");
-    }
+    // Target-level planners enforce model-specific --spec dflash + --vision compatibility
+    // (Muse-Glimmer 1.5 natively supports TP2 + DFlash2 + Vision together).
     if (default_max_tokens_explicit) {
         if (options.default_max_tokens <= 0) {
             throw std::invalid_argument("--default-max-tokens must be positive");

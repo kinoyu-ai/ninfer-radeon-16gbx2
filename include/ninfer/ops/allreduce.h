@@ -80,8 +80,13 @@
 
 #include <array>
 #include <cstddef>
+#include <memory>
 
 namespace ninfer::ops {
+
+#if defined(NINFER_USE_ROCM)
+struct RocmMailboxState;
+#endif
 
 // Probes cudaDeviceCanAccessPeer in both directions and enables peer access on both devices only
 // when both directions report support; a device that already had peer access enabled is left
@@ -130,9 +135,16 @@ public:
                pull_done_[0] != nullptr && pull_done_[1] != nullptr;
     }
 
+#if defined(NINFER_USE_ROCM)
+    [[nodiscard]] RocmMailboxState* rocm_mailbox() const noexcept { return mailbox_.get(); }
+#endif
+
 private:
     std::array<cudaEvent_t, 2> inputs_ready_{nullptr, nullptr};
     std::array<cudaEvent_t, 2> pull_done_{nullptr, nullptr};
+#if defined(NINFER_USE_ROCM)
+    std::unique_ptr<RocmMailboxState> mailbox_;
+#endif
 };
 
 /**

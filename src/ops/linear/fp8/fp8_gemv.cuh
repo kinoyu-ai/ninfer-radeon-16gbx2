@@ -37,6 +37,21 @@ static_assert(sizeof(Fp8CodePack<32>) == 32);
 
 template <Fp8CodeCache Cache, int Values>
 __device__ __forceinline__ Fp8CodePack<Values> load_fp8_codes(const std::uint8_t* pointer) {
+#if defined(NINFER_USE_ROCM)
+    if constexpr (Values == 32) {
+        Fp8CodePack<Values> result;
+        const Fp8CodePack<16> low  = load_vec<Fp8CodePack<16>>(pointer);
+        const Fp8CodePack<16> high = load_vec<Fp8CodePack<16>>(pointer + 16);
+#pragma unroll
+        for (int word = 0; word < 4; ++word) {
+            result.words[word]     = low.words[word];
+            result.words[word + 4] = high.words[word];
+        }
+        return result;
+    } else {
+        return load_vec<Fp8CodePack<Values>>(pointer);
+    }
+#else
     if constexpr (Values == 32) {
         Fp8CodePack<Values> result;
         const Fp8CodePack<16> low  = load_fp8_codes<Cache, 16>(pointer);
@@ -63,6 +78,7 @@ __device__ __forceinline__ Fp8CodePack<Values> load_fp8_codes(const std::uint8_t
                      : "l"(pointer));
         return result;
     }
+#endif
 }
 
 __device__ __forceinline__ float2 decode_fp8_e4m3x2(std::uint16_t storage) {

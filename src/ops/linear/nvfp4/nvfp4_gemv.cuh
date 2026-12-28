@@ -26,6 +26,9 @@ static_assert(sizeof(Nvfp4CodePack<32>) == 16);
 
 template <Nvfp4CodeCache Cache, int Values>
 __device__ __forceinline__ Nvfp4CodePack<Values> load_nvfp4_codes(const std::uint8_t* pointer) {
+#if defined(NINFER_USE_ROCM)
+    return load_vec<Nvfp4CodePack<Values>>(pointer);
+#else
     if constexpr (Cache == Nvfp4CodeCache::Default) {
         return load_vec<Nvfp4CodePack<Values>>(pointer);
     } else if constexpr (Values == 8) {
@@ -46,6 +49,7 @@ __device__ __forceinline__ Nvfp4CodePack<Values> load_nvfp4_codes(const std::uin
                      : "l"(pointer));
         return result;
     }
+#endif
 }
 
 template <class Geometry, class Schedule>

@@ -1,6 +1,10 @@
 add_executable(ninfer
   cli/main.cpp
   cli/options.cpp)
+if(NINFER_USE_ROCM)
+  target_include_directories(ninfer BEFORE PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/rocm_compat)
+endif()
 target_include_directories(ninfer PRIVATE
   ${PROJECT_SOURCE_DIR}/include
   ${PROJECT_SOURCE_DIR}/src
@@ -11,6 +15,10 @@ target_link_libraries(ninfer PRIVATE
   ninfer_product_prompt_input)
 
 add_executable(ninfer-serve serve/main.cpp)
+if(NINFER_USE_ROCM)
+  target_include_directories(ninfer-serve BEFORE PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/rocm_compat)
+endif()
 target_include_directories(ninfer-serve PRIVATE
   ${PROJECT_SOURCE_DIR}/include
   ${PROJECT_SOURCE_DIR}/src

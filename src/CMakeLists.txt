@@ -1,4 +1,8 @@
 function(ninfer_internal_includes target)
+  if(NINFER_USE_ROCM)
+    target_include_directories(${target} BEFORE PRIVATE
+      ${PROJECT_SOURCE_DIR}/src/rocm_compat)
+  endif()
   target_include_directories(${target} PRIVATE
     ${PROJECT_SOURCE_DIR}/include
     ${PROJECT_SOURCE_DIR}/src
@@ -7,10 +11,34 @@ function(ninfer_internal_includes target)
 endfunction()
 
 function(ninfer_cuda_archive target)
-  set_target_properties(${target} PROPERTIES
-    CUDA_SEPARABLE_COMPILATION ON
-    CUDA_RESOLVE_DEVICE_SYMBOLS ON)
-  target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
+  if(NINFER_USE_ROCM)
+    set(_hip_flags -x hip)
+    foreach(_arch ${CMAKE_HIP_ARCHITECTURES})
+      list(APPEND _hip_flags "--offload-arch=${_arch}")
+    endforeach()
+    list(APPEND _hip_flags
+      --rocm-path=${NINFER_ROCM_ROOT}
+      -mno-wavefrontsize64
+      -fno-fast-math
+      -Wno-unused-command-line-argument)
+    if(NINFER_ROCM_DEVLIB)
+      list(APPEND _hip_flags --rocm-device-lib-path=${NINFER_ROCM_DEVLIB})
+    endif()
+    get_target_property(_ninfer_srcs ${target} SOURCES)
+    foreach(_src ${_ninfer_srcs})
+      if(_src MATCHES "\\.cu$")
+        set_source_files_properties(${_src} PROPERTIES
+          LANGUAGE CXX
+          COMPILE_OPTIONS "${_hip_flags}")
+      endif()
+    endforeach()
+    target_link_libraries(${target} PUBLIC ${NINFER_GPU_RUNTIME_TARGET})
+  else()
+    set_target_properties(${target} PROPERTIES
+      CUDA_SEPARABLE_COMPILATION ON
+      CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+    target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
+  endif()
 endfunction()
 
 # Device/tensor/layout/graph primitives and the model-independent request runtime.
@@ -32,7 +60,11 @@ add_library(ninfer_core STATIC
   runtime/engine/request_memory.cpp)
 ninfer_internal_includes(ninfer_core)
 ninfer_cuda_archive(ninfer_core)
-target_link_libraries(ninfer_core PUBLIC CUDA::cudart CUDA::nvtx3 Threads::Threads)
+if(NINFER_USE_ROCM)
+  target_link_libraries(ninfer_core PUBLIC ${NINFER_GPU_RUNTIME_TARGET} Threads::Threads)
+else()
+  target_link_libraries(ninfer_core PUBLIC CUDA::cudart CUDA::nvtx3 Threads::Threads)
+endif()
 
 # Generic .ninfer framing, binding, and direct final materialization.
 add_library(ninfer_artifact STATIC
@@ -48,7 +80,7 @@ target_link_libraries(ninfer_artifact PUBLIC ninfer_core)
 # producer warpgroup to its consumer warpgroups. Relocatable device code makes ptxas
 # discard that contract, so this self-contained kernel is intentionally compiled in a
 # non-RDC archive and called through a host launcher from ninfer_ops.
-if(CMAKE_CUDA_ARCHITECTURES STREQUAL "120a")
+if(NOT NINFER_USE_ROCM AND CMAKE_CUDA_ARCHITECTURES STREQUAL "120a")
   add_library(ninfer_nvfp4_tma STATIC
     ops/linear/nvfp4/nvfp4_w4a4_tma.cu
     ops/linear_swiglu/nvfp4/nvfp4_linear_swiglu_w4a4_tma.cu)
@@ -62,6 +94,20 @@ endif()
 
 # Shared mathematical Ops. The list is intentionally explicit: adding a
 # source is a build-boundary decision, not an accidental recursive-glob side effect.
+if(NINFER_USE_ROCM AND NINFER_ROCM_MUSE_ONLY)
+  add_library(ninfer_ops STATIC
+    ops/common/allreduce.cu
+    ops/rocm/rdna4_kernels.cu
+    ops/rocm/rdna4_attention.cu
+    ops/launcher/add_bias.cu
+    ops/launcher/layer_norm.cu
+    ops/launcher/residual_add.cu
+    ops/launcher/rmsnorm.cu
+    ops/wrapper/add_bias.cpp
+    ops/wrapper/layer_norm.cpp
+    ops/wrapper/residual_add.cpp
+    ops/wrapper/rmsnorm.cpp)
+else()
 add_library(ninfer_ops STATIC
   ops/common/allreduce.cu
   ops/launcher/add_bias.cu
@@ -263,11 +309,17 @@ add_library(ninfer_ops STATIC
   ops/wrapper/sparse_moe.cpp
   ops/wrapper/vision_attention.cpp
   ops/wrapper/vision_pos_embed.cpp)
-if(CMAKE_CUDA_ARCHITECTURES MATCHES "^(86|89)$")
+endif()
+if(NOT (NINFER_USE_ROCM AND NINFER_ROCM_MUSE_ONLY))
+if(NINFER_USE_ROCM)
+  target_sources(ninfer_ops PRIVATE
+    ops/rocm/rdna4_kernels.cu
+    ops/rocm/rdna4_attention.cu)
+endif()
+if(NINFER_USE_ROCM OR CMAKE_CUDA_ARCHITECTURES MATCHES "^(86|89)$")
   get_target_property(ninfer_ops_sources ninfer_ops SOURCES)
   # NVFP4 W4A4 uses mma.sync...kind::mxf4nvf4.block_scale; FP8 A8 uses
-  # mma.sync...kind::f8f6f4. Both qualifiers are Blackwell-only, and sm_86 has no FP8 or FP4
-  # tensor-core path to fall back to, so the owning translation units cannot be compiled here.
+  # mma.sync...kind::f8f6f4. Both qualifiers are Blackwell-only, so exclude them on SM8x and ROCm.
   # The A16 dequantizing routes for both formats are kept and remain fully functional.
   list(FILTER ninfer_ops_sources EXCLUDE REGEX "nvfp4/.+_w4a4\\.cu$")
   list(FILTER ninfer_ops_sources EXCLUDE REGEX "fp8/.+_a8\\.cu$")
@@ -275,6 +327,10 @@ if(CMAKE_CUDA_ARCHITECTURES MATCHES "^(86|89)$")
   set_property(TARGET ninfer_ops PROPERTY SOURCES ${ninfer_ops_sources})
   target_sources(ninfer_ops PRIVATE ops/nvfp4_sm86_stubs.cpp ops/fp8_sm86_stubs.cpp)
   target_compile_definitions(ninfer_ops PUBLIC NINFER_SM8X_COMPAT=1)
+endif()
+endif()
+if(NINFER_USE_ROCM AND NINFER_ROCM_BLAS_TARGETS)
+  target_link_libraries(ninfer_ops PUBLIC ${NINFER_ROCM_BLAS_TARGETS})
 endif()
 ninfer_internal_includes(ninfer_ops)
 ninfer_cuda_archive(ninfer_ops)
@@ -292,14 +348,14 @@ ninfer_internal_includes(ninfer_text)
 add_library(ninfer_media_decode STATIC
   media/decode/decode.cpp)
 ninfer_internal_includes(ninfer_media_decode)
-target_link_libraries(ninfer_media_decode PRIVATE PkgConfig::FFMPEG)
+target_link_libraries(ninfer_media_decode PRIVATE ${NINFER_FFMPEG_TARGET})
 
 if(NINFER_BUILD_MEDIA_ACQUIRE)
   # Product-only path/data/HTTP acquisition. No target package links this library.
   add_library(ninfer_media_acquire STATIC
     product/media_acquire/acquire.cpp)
   ninfer_internal_includes(ninfer_media_acquire)
-  target_link_libraries(ninfer_media_acquire PRIVATE PkgConfig::LIBCURL)
+  target_link_libraries(ninfer_media_acquire PRIVATE ${NINFER_CURL_TARGET})
 endif()
 
 if(NINFER_BUILD_PROMPT_INPUT)
@@ -325,9 +381,12 @@ add_library(ninfer_engine STATIC
 ninfer_internal_includes(ninfer_engine)
 target_include_directories(ninfer_engine PUBLIC ${PROJECT_SOURCE_DIR}/include)
 
-add_subdirectory(targets/qwen3_6)
-add_subdirectory(targets/qwen3_6_27b)
-add_subdirectory(targets/qwen3_6_35b_a3b)
+if(NOT (NINFER_USE_ROCM AND NINFER_ROCM_MUSE_ONLY))
+  add_subdirectory(targets/qwen3_6)
+  add_subdirectory(targets/qwen3_6_27b)
+  add_subdirectory(targets/qwen3_6_35b_a3b)
+endif()
+add_subdirectory(targets/muse_glimmer_1_5)
 
 target_link_libraries(ninfer_engine
   PRIVATE
@@ -358,5 +417,5 @@ if(NINFER_BUILD_SERVE)
     ${PROJECT_SOURCE_DIR}/third_party/cpp-httplib)
   target_link_libraries(ninfer_serve
     PUBLIC ninfer_engine Threads::Threads
-    PRIVATE ninfer_media_acquire CUDA::cudart)
+    PRIVATE ninfer_media_acquire ${NINFER_GPU_RUNTIME_TARGET})
 endif()

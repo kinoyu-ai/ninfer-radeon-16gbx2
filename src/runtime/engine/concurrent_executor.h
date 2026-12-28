@@ -36,11 +36,14 @@ class ConcurrentExecutor {
     struct Request;
 
 public:
-    using Package  = typename Instance::Package;
-    using Program  = typename Package::Program;
-    using BasePlan = typename Package::RequestBasePlan;
-    using Plan     = typename Package::RequestPlan;
-    using Clock    = std::chrono::steady_clock;
+    using Package         = typename Instance::Package;
+    using Program         = typename Package::Program;
+    using PreparedPrompt  = typename Package::PreparedPrompt;
+    using OutputSession   = typename Package::OutputSession;
+    using PublishedOutput = decltype(std::declval<OutputSession&>().commit_preview());
+    using BasePlan        = typename Package::RequestBasePlan;
+    using Plan            = typename Package::RequestPlan;
+    using Clock           = std::chrono::steady_clock;
 
     ConcurrentExecutor(Instance& instance, const EngineOptions& options, const DeviceContext& device)
         : instance_(instance), device_(device.device), max_concurrency_(options.max_concurrency),
@@ -124,7 +127,7 @@ public:
         friend class ConcurrentExecutor;
     };
 
-    Submission submit(targets::qwen3_6::PreparedPrompt prompt, PromptSummary prompt_summary,
+    Submission submit(PreparedPrompt prompt, PromptSummary prompt_summary,
                       double prepare_seconds, ResolvedRequestOptions options,
                       Clock::time_point pending_deadline = {}) {
         const Clock::time_point submitted = Clock::now();
@@ -309,8 +312,8 @@ private:
     }
 
     struct Request {
-        Request(std::uint64_t request_identity, targets::qwen3_6::PreparedPrompt input,
-                targets::qwen3_6::OutputSession output_session, PromptSummary summary,
+        Request(std::uint64_t request_identity, PreparedPrompt input,
+                OutputSession output_session, PromptSummary summary,
                 double frontend_seconds, ResolvedRequestOptions request_options,
                 Clock::time_point limit, Clock::time_point submit_time)
             : id(request_identity), prompt(std::move(input)), output(std::move(output_session)),
@@ -318,8 +321,8 @@ private:
               options(std::move(request_options)), deadline(limit), submitted(submit_time) {}
 
         const std::uint64_t id;
-        targets::qwen3_6::PreparedPrompt prompt;
-        targets::qwen3_6::OutputSession output;
+        PreparedPrompt prompt;
+        OutputSession output;
         PromptSummary prompt_summary;
         double prepare_seconds = 0.0;
         ResolvedRequestOptions options;
@@ -390,7 +393,7 @@ private:
     };
 
     void append_output(const std::shared_ptr<Request>& request,
-                       targets::qwen3_6::PublishedOutput output) {
+                       PublishedOutput output) {
         if (output.empty()) { return; }
         {
             std::lock_guard lock(request->mutex);

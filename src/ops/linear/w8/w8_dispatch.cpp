@@ -1,5 +1,9 @@
 #include "ops/linear/w8/w8_dispatch.h"
 
+#if defined(NINFER_USE_ROCM)
+#include "ops/rocm/rdna4_kernels.h"
+#endif
+
 #include <stdexcept>
 
 namespace ninfer::ops::detail {
@@ -191,6 +195,12 @@ W8Launch select_w8_launch(std::int32_t n, std::int32_t k, std::int32_t t, Linear
 
 void w8_dispatch(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
                  cudaStream_t stream) {
+#if defined(NINFER_USE_ROCM)
+    if (policy != LinearPolicy::AllowA4 && (w.k % 32) == 0) {
+        ninfer::ops::rocm::launch_w8_linear(x, w, out, stream);
+        return;
+    }
+#endif
     const W8Launch launch = select_w8_launch(w.n, w.k, x.ne[1], policy);
     launch(x, w, out, stream);
 }

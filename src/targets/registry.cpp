@@ -221,6 +221,7 @@ ConstructedTarget construct_registered(const EngineOptions& options, ExecutionCo
 
 } // namespace
 
+#if !defined(NINFER_ROCM_MUSE_ONLY)
 LoadedQwen3_6_27B::LoadedQwen3_6_27B(std::unique_ptr<Qwen3_6_27B::LoadedModel> stable_model,
                                      const EngineOptions& options)
     : model(std::move(stable_model)), frontend(Qwen3_6_27B::make_frontend(*model, options)) {}
@@ -255,6 +256,25 @@ Qwen3_6_35BA3BInstance::Qwen3_6_35BA3BInstance(std::unique_ptr<LoadedQwen3_6_35B
                                              execution)) {}
 
 Qwen3_6_35BA3BInstance::~Qwen3_6_35BA3BInstance() = default;
+#endif
+
+LoadedMuseGlimmer1_5::LoadedMuseGlimmer1_5(
+    std::unique_ptr<MuseGlimmer1_5::LoadedModel> stable_model, const EngineOptions& options)
+    : model(std::move(stable_model)), frontend(MuseGlimmer1_5::make_frontend(*model, options)) {}
+
+LoadedMuseGlimmer1_5::~LoadedMuseGlimmer1_5() = default;
+
+MuseGlimmer1_5Instance::MuseGlimmer1_5Instance(std::unique_ptr<LoadedMuseGlimmer1_5> stable_loaded,
+                                               runtime::KvCapacityResolution resolution,
+                                               MuseGlimmer1_5::SequencePlan sequence_plan,
+                                               ExecutionContext& execution)
+    : loaded(std::move(stable_loaded)), kv_capacity_resolution(resolution),
+      request_memory(execution.primary(), sequence_plan.request_transient_capacity_bytes()),
+      capacity(sequence_plan.capacity()),
+      program(MuseGlimmer1_5::create_program(*loaded->model, std::move(sequence_plan),
+                                             execution)) {}
+
+MuseGlimmer1_5Instance::~MuseGlimmer1_5Instance() = default;
 
 ConstructedTarget construct_target(const EngineOptions& options, ExecutionContext& execution) {
     validate_options(options);
@@ -265,6 +285,7 @@ ConstructedTarget construct_target(const EngineOptions& options, ExecutionContex
 
     artifact::Reader reader(options.artifact_path);
     const auto& identity = reader.identity();
+#if !defined(NINFER_ROCM_MUSE_ONLY)
     if (identity.model_id == Qwen3_6_27B::model_id) {
         return construct_registered<Qwen3_6_27B, LoadedQwen3_6_27B, Qwen3_6_27BInstance>(
             options, execution, reader, load_start, Qwen3_6_27B::target_key);
@@ -276,6 +297,11 @@ ConstructedTarget construct_target(const EngineOptions& options, ExecutionContex
     if (identity.model_id == Qwen3_6_35BA3B::model_id) {
         return construct_registered<Qwen3_6_35BA3B, LoadedQwen3_6_35BA3B, Qwen3_6_35BA3BInstance>(
             options, execution, reader, load_start, Qwen3_6_35BA3B::target_key);
+    }
+#endif
+    if (identity.model_id == MuseGlimmer1_5::model_id) {
+        return construct_registered<MuseGlimmer1_5, LoadedMuseGlimmer1_5, MuseGlimmer1_5Instance>(
+            options, execution, reader, load_start, MuseGlimmer1_5::target_key);
     }
     throw std::runtime_error("artifact identity '" + identity.model_id + "/" + identity.weights_id +
                              "' has no registered target for this device");

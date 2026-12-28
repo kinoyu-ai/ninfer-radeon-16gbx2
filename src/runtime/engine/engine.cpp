@@ -6,7 +6,10 @@
 #include "runtime/engine/concurrent_executor.h"
 #include "targets/registry.h"
 
+#if !defined(NINFER_ROCM_MUSE_ONLY)
 #include <ninfer/targets/qwen3_6/prepared_prompt.h>
+#endif
+#include <ninfer/targets/muse_glimmer_1_5/package.h>
 
 #include <stdexcept>
 #include <string>
@@ -50,22 +53,9 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
 // DFlash's rejection with it.
 void require_supported_tp_features(const EngineOptions& options) {
     if (options.tp <= 1) { return; }
-    // MTP is split-aware: the stem's fc is row-parallel over the two unpacked norm halves, the
-    // MTP layer's attention/post-mixer are the same column/row-parallel pair the text layers use,
-    // the draft head is vocabulary-split with an allgather before the proposal argmax, and the GDN
-    // verify round records and folds per device. DFlash is not: its weights are sharded by the
-    // load plan but nothing in its forward path is.
-    if (options.speculative.backend == SpeculativeBackend::DFlash) {
-        throw std::invalid_argument(
-            "--tp 2 does not support the DFlash speculative backend in this build: the DFlash "
-            "weights are sharded by the load plan but the DFlash forward path is not split-aware "
-            "yet; use --tp 1, --spec mtp or --spec none");
-    }
-    // The Vision encoder runs entirely on the primary device against replicated weights and has no
-    // split path; the target layer states the same rule (layouts_impl.h validate_target_options).
-    if (options.enable_vision) {
-        throw std::invalid_argument("--tp 2 does not support Vision in this build; use --tp 1");
-    }
+    // Target-level validation (layouts_impl.h for Qwen3.6; MuseGlimmer1_5 natively supports
+    // TP2 + DFlash2 + Vision!) owns per-target feature compatibility.
+    (void)options;
 }
 
 // Resolves EngineOptions.tp/.device/.devices into the device id list ExecutionContext should
@@ -97,15 +87,23 @@ std::string context_capacity_error(std::uint32_t prompt_tokens, std::uint32_t ma
 
 class PreparedPrompt::Impl {
 public:
+#if defined(NINFER_ROCM_MUSE_ONLY)
+    using TargetPrompt = std::variant<targets::muse_glimmer_1_5::Package::PreparedPrompt>;
+#else
+    using TargetPrompt =
+        std::variant<targets::qwen3_6::PreparedPrompt, targets::muse_glimmer_1_5::Package::PreparedPrompt>;
+#endif
+
+    template <class T>
     Impl(PromptSummary prompt_summary, PromptPreparationStats preparation, SamplingMode mode,
-         targets::qwen3_6::PreparedPrompt prepared)
+         T prepared)
         : summary(std::move(prompt_summary)), prepare(std::move(preparation)), sampling_mode(mode),
           value(std::move(prepared)) {}
 
     PromptSummary summary;
     PromptPreparationStats prepare;
     SamplingMode sampling_mode = SamplingMode::Thinking;
-    targets::qwen3_6::PreparedPrompt value;
+    TargetPrompt value;
 };
 
 PreparedPrompt::PreparedPrompt() noexcept                            = default;
@@ -129,7 +127,19 @@ PreparedPrompt::operator bool() const noexcept { return impl_ != nullptr; }
 
 std::vector<TokenId> PreparedPrompt::debug_token_ids() const {
     if (impl_ == nullptr) { throw std::logic_error("PreparedPrompt is empty"); }
-    return targets::qwen3_6::PreparedPromptAccess::view(impl_->value).token_ids;
+    return std::visit(
+        [](const auto& p) -> std::vector<TokenId> {
+#if !defined(NINFER_ROCM_MUSE_ONLY)
+            using T = std::decay_t<decltype(p)>;
+            if constexpr (std::is_same_v<T, targets::qwen3_6::PreparedPrompt>) {
+                return targets::qwen3_6::PreparedPromptAccess::view(p).token_ids;
+            } else
+#endif
+            {
+                return p.token_ids();
+            }
+        },
+        impl_->value);
 }
 
 class GenerationHandle::Impl {
@@ -196,10 +206,16 @@ GenerationResult GenerationHandle::wait(OutputSink* sink, const CancellationView
 
 class Engine::Impl {
 public:
+    using ExecutorMuse = runtime::ConcurrentExecutor<targets::MuseGlimmer1_5Instance>;
+#if defined(NINFER_ROCM_MUSE_ONLY)
+    using Executor = std::variant<std::monostate, std::unique_ptr<ExecutorMuse>>;
+#else
     using Executor27 = runtime::ConcurrentExecutor<targets::Qwen3_6_27BInstance>;
     using Executor35 = runtime::ConcurrentExecutor<targets::Qwen3_6_35BA3BInstance>;
     using Executor =
-        std::variant<std::monostate, std::unique_ptr<Executor27>, std::unique_ptr<Executor35>>;
+        std::variant<std::monostate, std::unique_ptr<Executor27>, std::unique_ptr<Executor35>,
+                     std::unique_ptr<ExecutorMuse>>;
+#endif
 
     explicit Impl(EngineOptions engine_options)
         : options(std::move(engine_options)),
@@ -213,10 +229,15 @@ public:
             [&](auto& target_ptr) -> Executor {
                 using Instance =
                     typename std::remove_reference_t<decltype(target_ptr)>::element_type;
+#if !defined(NINFER_ROCM_MUSE_ONLY)
                 if constexpr (std::is_same_v<Instance, targets::Qwen3_6_27BInstance>) {
                     return std::make_unique<Executor27>(*target_ptr, options, device);
-                } else {
+                } else if constexpr (std::is_same_v<Instance, targets::Qwen3_6_35BA3BInstance>) {
                     return std::make_unique<Executor35>(*target_ptr, options, device);
+                } else
+#endif
+                {
+                    return std::make_unique<ExecutorMuse>(*target_ptr, options, device);
                 }
             },
             active);
@@ -355,7 +376,12 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
             if constexpr (std::is_same_v<Executor, std::monostate>) {
                 throw std::logic_error("concurrent Engine executor is unavailable");
             } else {
-                auto submission = executor->submit(std::move(prompt.impl_->value), prompt_summary,
+                using ExpectedPrompt = typename Executor::element_type::PreparedPrompt;
+                auto* typed_prompt   = std::get_if<ExpectedPrompt>(&prompt.impl_->value);
+                if (typed_prompt == nullptr) {
+                    throw std::invalid_argument("PreparedPrompt target does not match active Engine");
+                }
+                auto submission = executor->submit(std::move(*typed_prompt), prompt_summary,
                                                    prepare_seconds, std::move(resolved_options),
                                                    pending_deadline);
                 return GenerationHandle(std::make_unique<GenerationHandle::Impl>(
